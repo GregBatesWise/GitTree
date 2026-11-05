@@ -39,13 +39,28 @@ export async function repoName(path: string): Promise<string> {
 export async function status(path: string): Promise<StatusResult> {
   // --untracked-files=all lists new files individually instead of collapsing a
   // brand-new directory to a single entry, so added files always show up.
-  const res = await gitOk(path, [
-    'status',
-    '--porcelain=v2',
-    '--branch',
-    '--untracked-files=all'
+  const [res, mergeMessage] = await Promise.all([
+    gitOk(path, ['status', '--porcelain=v2', '--branch', '--untracked-files=all']),
+    readMergeMessage(path)
   ])
-  return P.parseStatus(res.stdout)
+  return { ...P.parseStatus(res.stdout), mergeMessage }
+}
+
+async function readMergeMessage(path: string): Promise<string | null> {
+  const dir = await gitDir(path)
+  if (!dir) return null
+  try {
+    const text = await fs.readFile(join(dir, 'MERGE_MSG'), 'utf8')
+    // `commit -m` keeps '#' lines, so drop git's "# Conflicts:" hints here.
+    const msg = text
+      .split(/\r?\n/)
+      .filter((l) => !l.startsWith('#'))
+      .join('\n')
+      .trim()
+    return msg || null
+  } catch {
+    return null
+  }
 }
 
 // --- Caching --------------------------------------------------------------

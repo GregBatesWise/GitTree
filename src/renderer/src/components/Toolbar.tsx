@@ -202,6 +202,8 @@ export function Toolbar() {
   const busy = useStore((s) => s.busy)
   const groups = useStore((s) => s.groups)
   const activeGroupId = useStore((s) => s.activeGroupId)
+  const repos = useStore((s) => s.repos)
+  const copyText = useStore((s) => s.copyText)
 
   const [branchOpen, setBranchOpen] = useState(false)
   const [tagOpen, setTagOpen] = useState(false)
@@ -216,6 +218,9 @@ export function Toolbar() {
   const behind = status?.behind ?? 0
   const noUpstream = !!(hasRepo && status && status.branch && !status.upstream)
   const disabled = !hasRepo || !!busy
+  const repoName = repos.find((r) => r.path === active)?.name
+  const reviewPrompt =
+    repoName && status?.branch ? `/code-review branch ${status.branch} on ${repoName}` : null
 
   return (
     <div className="toolbar">
@@ -261,6 +266,13 @@ export function Toolbar() {
         disabled={!hasRepo}
         onClick={() => revealFolder()}
         title="Show this repository in the file manager"
+      />
+      <TBtn
+        icon="⧉"
+        label="Review"
+        disabled={!reviewPrompt}
+        onClick={() => reviewPrompt && copyText(reviewPrompt)}
+        title={reviewPrompt ? `Copy "${reviewPrompt}"` : 'No branch checked out'}
       />
 
       <div className="tb-sep" />

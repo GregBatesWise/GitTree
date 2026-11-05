@@ -96,6 +96,8 @@ function FileRow({
   )
 }
 
+let autofilledMerge = ''
+
 function CommitBox() {
   const [amend, setAmend] = useState(false)
   const [pushOnCommit, setPushOnCommit] = useState(false)
@@ -111,6 +113,16 @@ function CommitBox() {
   const activeGroupId = useStore((s) => s.activeGroupId)
   const commit = useStore((s) => s.commit)
   const busy = useStore((s) => s.busy)
+
+  const mergeMessage = status?.mergeMessage ?? null
+  useEffect(() => {
+    if (!active || !mergeMessage) return
+    const key = `${active}\n${mergeMessage}`
+    // Once per merge, so clearing the box doesn't bring the message back.
+    if (autofilledMerge === key) return
+    autofilledMerge = key
+    if (!message.trim()) setMessage(mergeMessage)
+  }, [active, mergeMessage])
 
   // The group selected in the toolbar filter can define a feature id that is
   // appended to every commit. When no group is selected (All repos) — or the

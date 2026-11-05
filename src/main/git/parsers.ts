@@ -72,7 +72,8 @@ export function parseStatus(raw: string): StatusResult {
     ahead: 0,
     behind: 0,
     staged: [],
-    unstaged: []
+    unstaged: [],
+    mergeMessage: null
   }
   for (const line of raw.split('\n')) {
     if (!line) continue

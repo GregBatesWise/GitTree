@@ -71,6 +71,8 @@ export interface StatusResult {
   behind: number
   staged: FileChange[]
   unstaged: FileChange[]
+  /** Git's prepared message (MERGE_MSG) while a merge is in progress, comments stripped. */
+  mergeMessage: string | null
 }
 
 /** Everything a full repository refresh shows (bar status and submodules, loaded separately). */
