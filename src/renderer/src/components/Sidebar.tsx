@@ -4,7 +4,13 @@ import { Modal } from './Dialog'
 import { ContextMenu, type MenuItem } from './ContextMenu'
 import { DeleteBranchDialog } from './DeleteBranchDialog'
 import { DropStashDialog } from './DropStashDialog'
-import type { BranchInfo, StashInfo, SubmoduleInfo } from '@shared/types'
+import {
+  NewWorktreeDialog,
+  RemoveWorktreeDialog,
+  type NewWorktreeInitial
+} from './WorktreeDialogs'
+import { baseName, samePath } from '@shared/paths'
+import type { BranchInfo, StashInfo, SubmoduleInfo, WorktreeInfo } from '@shared/types'
 
 function subStateLabel(state: SubmoduleInfo['state']): string {
   switch (state) {
@@ -142,6 +148,12 @@ export function Sidebar({ width }: { width?: number }) {
   const copyText = useStore((s) => s.copyText)
   const updateSubmodules = useStore((s) => s.updateSubmodules)
   const updateSubmodule = useStore((s) => s.updateSubmodule)
+  const worktrees = useStore((s) => s.worktrees)
+  const openWorktree = useStore((s) => s.openWorktree)
+  const pruneWorktrees = useStore((s) => s.pruneWorktrees)
+  const setWorktreeLocked = useStore((s) => s.setWorktreeLocked)
+  const revealPath = useStore((s) => s.revealPath)
+  const openTerminalAt = useStore((s) => s.openTerminalAt)
 
   const [remoteDlg, setRemoteDlg] = useState(false)
   const tagRemote = remotes.find((r) => r.name === 'origin')?.name ?? remotes[0]?.name
@@ -161,12 +173,39 @@ export function Sidebar({ width }: { width?: number }) {
   const [renameTarget, setRenameTarget] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<BranchInfo | null>(null)
   const [dropStash, setDropStash] = useState<StashInfo | null>(null)
+  const [newWorktree, setNewWorktree] = useState<NewWorktreeInitial | null>(null)
+  const [removeWt, setRemoveWt] = useState<WorktreeInfo | null>(null)
+  const [wtMenu, setWtMenu] = useState<{ x: number; y: number; wt: WorktreeInfo } | null>(null)
 
   if (!active) return <div className="sidebar" style={{ width }} />
 
   const locals = branches.filter((b) => !b.isRemote)
   const remoteBranches = branches.filter((b) => b.isRemote)
   const changes = (status?.staged.length ?? 0) + (status?.unstaged.length ?? 0)
+  // Open by default once there is more than the main working tree to show.
+  const wtCollapsed = collapsed.worktrees ?? worktrees.length <= 1
+  const prunable = worktrees.some((w) => w.prunable)
+
+  /** The other worktree a local branch is checked out in, if any. */
+  const elsewhere = (b: BranchInfo): WorktreeInfo | null => {
+    if (b.current || !b.worktreePath) return null
+    return (
+      worktrees.find((w) => samePath(w.path, b.worktreePath)) ?? {
+        // Not in the list yet (it loads separately): enough to open it.
+        path: b.worktreePath,
+        head: null,
+        branch: b.name,
+        detached: false,
+        bare: false,
+        main: false,
+        current: false,
+        locked: false,
+        lockReason: null,
+        prunable: false,
+        changes: null
+      }
+    )
+  }
 
   // The remote counterpart of a local branch: its upstream when one is
   // configured, otherwise a same-named branch that exists on a remote.
@@ -177,21 +216,83 @@ export function Sidebar({ width }: { width?: number }) {
 
   const buildBranchMenu = (b: BranchInfo): MenuItem[] => {
     const items: MenuItem[] = []
-    if (!b.current) items.push({ label: 'Checkout', onClick: () => checkout(b.name) })
+    if (b.isRemote) {
+      const name = b.name.replace(/^[^/]+\//, '')
+      const local = locals.find((l) => l.upstream === b.name) ??
+        locals.find((l) => !l.upstream && l.name === name)
+      return [{
+        label: 'Open Branch in Worktree\u2026',
+        disabled: local?.current,
+        onClick: () => {
+          if (local?.worktreePath) openWorktree(local.worktreePath)
+          else if (local) setNewWorktree({ mode: 'existing', branch: local.name })
+          else setNewWorktree({
+            mode: 'new',
+            branch: locals.some((l) => l.name === name) ? '' : name,
+            startPoint: b.name
+          })
+        }
+      }]
+    }
+    const wt = elsewhere(b)
+    if (wt) items.push({ label: 'Open Branch in Worktree', onClick: () => openWorktree(wt.path) })
+    else if (!b.current) items.push({ label: 'Checkout', onClick: () => checkout(b.name) })
+    items.push({
+      label: b.worktreePath || b.current ? 'New Worktree from Branch\u2026' : 'Open Branch in Worktree\u2026',
+      // A branch can only be checked out once, so one already in use is branched from.
+      onClick: () =>
+        setNewWorktree(
+          b.worktreePath || b.current
+            ? { mode: 'new', startPoint: b.name }
+            : { mode: 'existing', branch: b.name }
+        )
+    })
     items.push({ label: 'Rename\u2026', onClick: () => setRenameTarget(b.name) })
     if (!b.current) {
       items.push({ label: 'Merge into Current Branch', onClick: () => merge(b.name) })
       items.push({ separator: true })
-      items.push({
-        label: 'Delete Branch…',
-        danger: true,
-        onClick: () => setDeleteTarget(b)
-      })
+      if (!wt) {
+        items.push({
+          label: 'Delete Branch…',
+          danger: true,
+          onClick: () => setDeleteTarget(b)
+        })
+      }
+    }
+    const linked = worktrees.find((w) => !w.main && !w.prunable && w.branch === b.name)
+    if (linked) {
+      if (b.current) items.push({ separator: true })
+      items.push({ label: 'Delete Worktree\u2026', danger: true, onClick: () => setRemoveWt(linked) })
     }
     items.push({ separator: true })
     items.push({ label: 'Copy Branch Name', onClick: () => copyText(b.name) })
     return items
   }
+
+  const buildWorktreeMenu = (w: WorktreeInfo): MenuItem[] => {
+    const items: MenuItem[] = []
+    if (!w.current && !w.prunable) {
+      items.push({ label: 'Open', onClick: () => openWorktree(w.path) })
+    }
+    if (!w.prunable) {
+      items.push({ label: 'Show in Explorer', onClick: () => revealPath(w.path) })
+      items.push({ label: 'Open Terminal Here', onClick: () => openTerminalAt(w.path) })
+    }
+    items.push({ label: 'Copy Path', onClick: () => copyText(w.path) })
+    if (!w.main) {
+      items.push({ separator: true })
+      items.push({
+        label: w.locked ? 'Unlock' : 'Lock',
+        onClick: () => setWorktreeLocked(w, !w.locked)
+      })
+      if (w.prunable) items.push({ label: 'Prune Stale Worktrees', onClick: () => pruneWorktrees() })
+      else items.push({ label: 'Delete Worktree\u2026', danger: true, onClick: () => setRemoveWt(w) })
+    }
+    return items
+  }
+
+  const worktreeLabel = (w: WorktreeInfo): string =>
+    w.bare ? '(bare)' : (w.branch ?? `(detached ${w.head?.slice(0, 7) ?? ''})`)
 
   return (
     <div className="sidebar" style={{ width }}>
@@ -223,21 +324,40 @@ export function Sidebar({ width }: { width?: number }) {
         </div>
         {!collapsed.branches && (
           <>
-            {locals.map((b) => (
+            {locals.map((b) => {
+              const wt = elsewhere(b)
+              return (
               <div
                 key={b.name}
-                className={'side-item' + (b.current ? ' current' : '') + (b.gone ? ' gone' : '')}
-                title={b.current ? b.name + ' (current)' : 'Double-click to check out ' + b.name}
+                className={
+                  'side-item' +
+                  (b.current ? ' current' : '') +
+                  (b.gone ? ' gone' : '') +
+                  (wt ? ' in-worktree' : '')
+                }
+                title={
+                  b.current
+                    ? b.name + ' (current)'
+                    : wt
+                      ? `${b.name} is checked out in the worktree at ${wt.path}\nDouble-click to open that worktree`
+                      : 'Double-click to check out ' + b.name
+                }
                 onDoubleClick={() => {
-                  if (!b.current) checkout(b.name)
+                  if (wt) openWorktree(wt.path)
+                  else if (!b.current) checkout(b.name)
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault()
                   setBranchMenu({ x: e.clientX, y: e.clientY, branch: b })
                 }}
               >
-                <span className="ico">{b.current ? '●' : '○'}</span>
+                <span className="ico">{b.current ? '●' : wt ? '◐' : '○'}</span>
                 <span className="label">{b.name}</span>
+                {wt && (
+                  <span className="wt-badge" title={`Checked out in ${wt.path}`}>
+                    {wt.main ? 'main' : baseName(wt.path)}
+                  </span>
+                )}
                 {!b.gone && remoteFor(b) && (
                   <span className="remote-badge" title={`Remote branch: ${remoteFor(b)}`}>
                     ⇅
@@ -259,21 +379,118 @@ export function Sidebar({ width }: { width?: number }) {
                 )}
                 {!b.current && (
                   <span className="hover-actions" onClick={(e) => e.stopPropagation()}>
+                    {wt && (
+                      <button className="mini-btn" onClick={() => openWorktree(wt.path)}>
+                        Open
+                      </button>
+                    )}
                     <button className="mini-btn" onClick={() => merge(b.name)}>
                       Merge
                     </button>
-                    <button
-                      className="mini-btn danger"
-                      title="Delete branch"
-                      onClick={() => setDeleteTarget(b)}
-                    >
-                      ✕
-                    </button>
+                    {!wt && (
+                      <button
+                        className="mini-btn danger"
+                        title="Delete branch"
+                        onClick={() => setDeleteTarget(b)}
+                      >
+                        ✕
+                      </button>
+                    )}
                   </span>
                 )}
               </div>
-            ))}
+              )
+            })}
             {!locals.length && <div className="side-empty">No local branches</div>}
+          </>
+        )}
+      </div>
+
+      <div className="side-section">
+        <div className="side-head">
+          <span
+            className="side-title"
+            onClick={() => setCollapsed((c) => ({ ...c, worktrees: !wtCollapsed }))}
+          >
+            <span className="chevron">{wtCollapsed ? '▸' : '▾'}</span>
+            Worktrees
+            {worktrees.length > 1 && <span className="side-count">{worktrees.length}</span>}
+          </span>
+          {prunable && (
+            <button
+              title="Prune stale worktrees (their folders no longer exist)"
+              onClick={() => pruneWorktrees()}
+            >
+              ⌫
+            </button>
+          )}
+          <button title="New worktree" onClick={() => setNewWorktree({ mode: 'new' })}>
+            ＋
+          </button>
+        </div>
+        {!wtCollapsed && (
+          <>
+            {worktrees.map((w) => (
+              <div
+                key={w.path}
+                className={
+                  'side-item wt-item' +
+                  (w.current ? ' current' : '') +
+                  (w.prunable ? ' gone' : '')
+                }
+                title={
+                  w.path +
+                  (w.main ? '\nMain working tree' : '') +
+                  (w.locked ? `\nLocked${w.lockReason ? `: ${w.lockReason}` : ''}` : '') +
+                  (w.prunable ? '\nFolder is missing — prune to forget it' : '') +
+                  (w.current ? '' : w.prunable ? '' : '\nDouble-click to open')
+                }
+                onDoubleClick={() => {
+                  if (!w.current && !w.prunable) openWorktree(w.path)
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  setWtMenu({ x: e.clientX, y: e.clientY, wt: w })
+                }}
+              >
+                <span className="ico">{w.current ? '●' : w.main ? '⌂' : '○'}</span>
+                <span className="label">{worktreeLabel(w)}</span>
+                <span className="wt-path">{w.main ? 'main' : baseName(w.path)}</span>
+                {w.locked && (
+                  <span className="track" title="Locked">
+                    🔒
+                  </span>
+                )}
+                {w.prunable && <span className="gone-badge">missing</span>}
+                {!!w.changes && (
+                  <span className="track" title={`${w.changes} uncommitted change(s)`}>
+                    ✎{w.changes}
+                  </span>
+                )}
+                {!w.current && !w.prunable && (
+                  <span className="hover-actions" onDoubleClick={(e) => e.stopPropagation()}>
+                    <button className="mini-btn" onClick={() => openWorktree(w.path)}>
+                      Open
+                    </button>
+                  </span>
+                )}
+                {!w.main && !w.prunable && (
+                  <button
+                    className="mini-btn danger"
+                    title={`Delete worktree: ${w.path}`}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    onClick={() => setRemoveWt(w)}
+                  >
+                    Delete
+                  </button>
+                )}
+              </div>
+            ))}
+            {worktrees.length <= 1 && (
+              <div className="side-empty">
+                Only the main working tree — use ＋ to check a branch out in a second folder
+              </div>
+            )}
           </>
         )}
       </div>
@@ -296,6 +513,10 @@ export function Sidebar({ width }: { width?: number }) {
                 key={b.name}
                 className="side-item"
                 title={'Check out ' + b.name}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  setBranchMenu({ x: e.clientX, y: e.clientY, branch: b })
+                }}
                 onClick={() => checkout(b.name.replace(/^[^/]+\//, ''))}
               >
                 <span className="ico">⤓</span>
@@ -469,6 +690,18 @@ export function Sidebar({ width }: { width?: number }) {
         <DeleteBranchDialog branch={deleteTarget} onClose={() => setDeleteTarget(null)} />
       )}
       {dropStash && <DropStashDialog stash={dropStash} onClose={() => setDropStash(null)} />}
+      {wtMenu && (
+        <ContextMenu
+          x={wtMenu.x}
+          y={wtMenu.y}
+          items={buildWorktreeMenu(wtMenu.wt)}
+          onClose={() => setWtMenu(null)}
+        />
+      )}
+      {newWorktree && (
+        <NewWorktreeDialog initial={newWorktree} onClose={() => setNewWorktree(null)} />
+      )}
+      {removeWt && <RemoveWorktreeDialog worktree={removeWt} onClose={() => setRemoveWt(null)} />}
     </div>
   )
 }

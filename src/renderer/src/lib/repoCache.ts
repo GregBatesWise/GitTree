@@ -5,7 +5,8 @@ import type {
   StashInfo,
   StatusResult,
   SubmoduleInfo,
-  TagInfo
+  TagInfo,
+  WorktreeInfo
 } from '@shared/types'
 
 /**
@@ -25,6 +26,8 @@ export interface RepoCacheEntry {
   remotes: RemoteInfo[]
   tags: TagInfo[]
   submodules: SubmoduleInfo[]
+  /** Absent in caches written before worktree support. */
+  worktrees?: WorktreeInfo[]
   remoteTags: string[] | null
   /** When remoteTags was last read from the remote (epoch ms); 0 = never. */
   remoteTagsAt: number
@@ -91,6 +94,7 @@ function validEntry(entry: Partial<RepoCacheEntry> | undefined): RepoCacheEntry 
     ...(entry as RepoCacheEntry),
     historyBranch: typeof entry?.historyBranch === 'string' ? entry.historyBranch : '',
     logKey: typeof entry?.logKey === 'string' ? entry.logKey : '',
+    worktrees: Array.isArray(entry?.worktrees) ? entry.worktrees : undefined,
     remoteTags: Array.isArray(entry?.remoteTags) ? entry.remoteTags : null,
     // Re-check the remote once per session rather than trusting a day-old answer.
     remoteTagsAt: 0,

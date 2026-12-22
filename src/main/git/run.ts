@@ -68,6 +68,8 @@ function isLocalRead(args: string[]): boolean {
       return true
     case 'stash':
       return next === 'list' || next === 'show'
+    case 'worktree':
+      return next === 'list'
     case 'remote':
       return next === undefined || next === '-v'
     case 'config':

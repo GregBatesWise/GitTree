@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { CH } from '../shared/channels'
 import type {
+  AddWorktreeOptions,
   ApplyPatchOptions,
   AppSettings,
   BranchInfo,
@@ -10,22 +11,26 @@ import type {
   FetchOptions,
   FileDiff,
   GitResult,
+  GroupCompleteOverride,
   GroupRepoResult,
   PullOptions,
   PushOptions,
   RemoteInfo,
   RepoBookmark,
   RepoGroup,
+  ReviewDetail,
   RepoSnapshot,
   ResetMode,
   StashDetail,
   StashInfo,
   StatusResult,
   SubmoduleInfo,
-  TagInfo
+  TagInfo,
+  WorktreeInfo
 } from '../shared/types'
 
 const api = {
+  setTaskbarActivity: (active: boolean): void => ipcRenderer.send(CH.taskbarActivity, active),
   listRepos: (): Promise<RepoBookmark[]> => ipcRenderer.invoke(CH.reposList),
   addRepo: (path: string): Promise<GitResult<RepoBookmark>> => ipcRenderer.invoke(CH.repoAdd, path),
   removeRepo: (id: string): Promise<void> => ipcRenderer.invoke(CH.repoRemove, id),
@@ -40,6 +45,8 @@ const api = {
     ipcRenderer.invoke(CH.groupSetMembership, repoId, groupId, member),
   setGroupFeatureId: (id: string, featureId: string): Promise<void> =>
     ipcRenderer.invoke(CH.groupSetFeatureId, id, featureId),
+  setGroupWorktrees: (id: string, patch: Record<string, string | null>, base?: string): Promise<void> =>
+    ipcRenderer.invoke(CH.groupSetWorktrees, id, patch, base),
   checkGroupBranch: (
     paths: string[],
     base: string,
@@ -64,6 +71,20 @@ const api = {
     branch: string
   ): Promise<GitResult<GroupRepoResult[]>> =>
     ipcRenderer.invoke(CH.groupCheckoutRun, paths, branch),
+  checkGroupComplete: (
+    paths: string[],
+    base: string,
+    branch: string,
+    overrides: Record<string, GroupCompleteOverride>
+  ): Promise<GitResult<GroupRepoResult[]>> =>
+    ipcRenderer.invoke(CH.groupCompleteCheck, paths, base, branch, overrides),
+  completeGroup: (
+    paths: string[],
+    base: string,
+    branch: string,
+    overrides: Record<string, GroupCompleteOverride>
+  ): Promise<GitResult<GroupRepoResult[]>> =>
+    ipcRenderer.invoke(CH.groupCompleteRun, paths, base, branch, overrides),
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke(CH.settingsGet),
   setSettings: (patch: Partial<AppSettings>): Promise<AppSettings> =>
     ipcRenderer.invoke(CH.settingsSet, patch),
@@ -75,6 +96,8 @@ const api = {
   openInTerminal: (p: string): Promise<GitResult> => ipcRenderer.invoke(CH.openInTerminal, p),
   openFile: (p: string, file: string): Promise<GitResult> =>
     ipcRenderer.invoke(CH.openFile, p, file),
+  copyFileContents: (p: string, file: string): Promise<GitResult> =>
+    ipcRenderer.invoke(CH.copyFileContents, p, file),
 
   status: (p: string): Promise<GitResult<StatusResult>> => ipcRenderer.invoke(CH.status, p),
   snapshot: (
@@ -94,6 +117,14 @@ const api = {
   tags: (p: string): Promise<GitResult<TagInfo[]>> => ipcRenderer.invoke(CH.tags, p),
   submodules: (p: string): Promise<GitResult<SubmoduleInfo[]>> =>
     ipcRenderer.invoke(CH.submodules, p),
+  worktrees: (p: string): Promise<GitResult<WorktreeInfo[]>> => ipcRenderer.invoke(CH.worktrees, p),
+  addWorktree: (p: string, opts: AddWorktreeOptions): Promise<GitResult> =>
+    ipcRenderer.invoke(CH.worktreeAdd, p, opts),
+  removeWorktree: (p: string, target: string, force: boolean): Promise<GitResult> =>
+    ipcRenderer.invoke(CH.worktreeRemove, p, target, force),
+  pruneWorktrees: (p: string): Promise<GitResult> => ipcRenderer.invoke(CH.worktreePrune, p),
+  lockWorktree: (p: string, target: string, lock: boolean, reason?: string): Promise<GitResult> =>
+    ipcRenderer.invoke(CH.worktreeLock, p, target, lock, reason),
 
   diffWorking: (
     p: string,
@@ -105,14 +136,17 @@ const api = {
     ipcRenderer.invoke(CH.commitFiles, p, hash),
   commitFileDiff: (p: string, hash: string, file: string): Promise<GitResult<FileDiff>> =>
     ipcRenderer.invoke(CH.commitFileDiff, p, hash, file),
+  reviewFiles: (p: string, base: string): Promise<GitResult<ReviewDetail>> =>
+    ipcRenderer.invoke(CH.reviewFiles, p, base),
   compareFiles: (p: string, base: string, target: string): Promise<GitResult<CompareDetail>> =>
     ipcRenderer.invoke(CH.compareFiles, p, base, target),
   compareFileDiff: (
     p: string,
     base: string,
     target: string,
-    file: string
-  ): Promise<GitResult<FileDiff>> => ipcRenderer.invoke(CH.compareFileDiff, p, base, target, file),
+    file: string,
+    origPath?: string
+  ): Promise<GitResult<FileDiff>> => ipcRenderer.invoke(CH.compareFileDiff, p, base, target, file, origPath),
 
   stashFiles: (p: string, ref: string): Promise<GitResult<StashDetail>> =>
     ipcRenderer.invoke(CH.stashFiles, p, ref),

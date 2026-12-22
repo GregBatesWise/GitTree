@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { buildLinePatch } from './lib/patch'
+import { resolveShortcuts, shortcutOverrides, type Shortcuts } from './lib/shortcuts'
 import {
   dropCachedRepo,
   getCachedRepo,
@@ -21,14 +22,18 @@ import type {
   RemoteInfo,
   RepoBookmark,
   RepoGroup,
+  GroupCompleteOverride,
   RepoSnapshot,
   ResetMode,
   StashDetail,
   StashInfo,
   StatusResult,
   SubmoduleInfo,
-  TagInfo
+  TagInfo,
+  AddWorktreeOptions,
+  WorktreeInfo
 } from '@shared/types'
+import { canonicalPath, samePath } from '@shared/paths'
 
 const api = window.api
 
@@ -80,6 +85,8 @@ export interface AppState {
   /** Tag names on the default remote; null = not known (no remote, offline, or not loaded yet). */
   remoteTags: string[] | null
   submodules: SubmoduleInfo[]
+  /** Every working tree of the active repository, the main one first. */
+  worktrees: WorktreeInfo[]
 
   historyBranch: string
   historyBranchAuto: boolean
@@ -106,6 +113,9 @@ export interface AppState {
   /** Whether the group's feature id is appended to commit messages. Persisted
    *  via AppSettings; defaults to true. */
   appendFeatureId: boolean
+
+  /** Working-copy keyboard shortcuts, defaults merged with AppSettings.shortcuts. */
+  shortcuts: Shortcuts
 
   loading: boolean
   busy: string | null
@@ -134,15 +144,38 @@ export interface AppState {
     base: string,
     branch: string
   ) => Promise<GroupRepoResult[] | null>
+  /** Creates `branch` from the latest `base` in a new worktree per repository,
+   *  saved as the group's folder for each (`groupId`). */
   createGroupBranch: (
     paths: string[],
     base: string,
-    branch: string
+    branch: string,
+    groupId?: string
   ) => Promise<GroupRepoResult[] | null>
   /** Dry run of checkoutGroupBranch, so blockers show before anything is changed. */
   checkGroupCheckout: (paths: string[], branch: string) => Promise<GroupRepoResult[] | null>
   checkGroupClean: (paths: string[]) => Promise<GroupRepoResult[] | null>
   checkoutGroupBranch: (paths: string[], branch: string) => Promise<GroupRepoResult[] | null>
+  /** Dry run of completeGroup, so blockers show before anything is changed. */
+  checkGroupComplete: (
+    paths: string[],
+    base: string,
+    branch: string,
+    overrides: Record<string, GroupCompleteOverride>,
+    /** Leave the shared busy flag alone, so several can run at once. */
+    quiet?: boolean
+  ) => Promise<GroupRepoResult[] | null>
+  /** Removes the feature's worktrees, moves folders on it to the local `base`,
+   *  deletes the feature branch in every repository, then optionally the group.
+   *  `onProgress` hears each repository start (null) and finish. */
+  completeGroup: (
+    group: RepoGroup,
+    base: string,
+    branch: string,
+    overrides: Record<string, GroupCompleteOverride>,
+    removeGroup: boolean,
+    onProgress?: (path: string, result: GroupRepoResult | null) => void
+  ) => Promise<GroupRepoResult[] | null>
   refreshAll: () => Promise<void>
   refreshStatus: () => Promise<void>
   setView: (view: MainView) => void
@@ -174,6 +207,7 @@ export interface AppState {
   commit: (message: string, amend: boolean, push: boolean) => Promise<boolean>
   setCommitDraft: (message: string) => void
   setAppendFeatureId: (on: boolean) => void
+  setShortcuts: (shortcuts: Shortcuts) => void
 
   push: (setUpstream: boolean) => Promise<void>
   pull: () => Promise<void>
@@ -201,6 +235,21 @@ export interface AppState {
 
   updateSubmodules: () => Promise<void>
   updateSubmodule: (path: string) => Promise<void>
+
+  /** Switches to another working tree of the active repository. */
+  openWorktree: (path: string) => Promise<void>
+  /** Creates a worktree, then opens it (`open`) or just refreshes the list. */
+  addWorktree: (opts: AddWorktreeOptions, open: boolean) => Promise<boolean>
+  /** Removes a linked worktree, then optionally deletes the branch it had checked out. */
+  removeWorktree: (
+    wt: WorktreeInfo,
+    force: boolean,
+    deleteBranch?: { name: string; force: boolean }
+  ) => Promise<boolean>
+  pruneWorktrees: () => Promise<void>
+  setWorktreeLocked: (wt: WorktreeInfo, locked: boolean) => Promise<void>
+  revealPath: (path: string) => Promise<void>
+  openTerminalAt: (path: string) => Promise<void>
 
   revealInFileManager: () => Promise<void>
   openInTerminal: () => Promise<void>
@@ -236,6 +285,27 @@ export function activeLineSelection(
   return ls
 }
 
+/**
+ * The bookmark a working tree belongs to: its own, or — for a linked worktree
+ * that isn't bookmarked — the bookmark of another working tree of the same
+ * repository. Group membership, feature ids and the repo picker go through
+ * this, so opening a worktree behaves like opening the repository it is part of.
+ */
+export function bookmarkFor(
+  s: Pick<AppState, 'repos' | 'worktrees' | 'activeRepoPath'>,
+  path: string | null
+): RepoBookmark | undefined {
+  if (!path) return undefined
+  const direct = s.repos.find((r) => samePath(r.path, path))
+  if (direct) return direct
+  const siblings = samePath(path, s.activeRepoPath) ? s.worktrees : []
+  return s.repos.find(
+    (r) =>
+      siblings.some((w) => samePath(w.path, r.path)) ||
+      getCachedRepo(r.path)?.worktrees?.some((w) => samePath(w.path, path))
+  )
+}
+
 // Bumped by every status fetch; a fetch only publishes if it is still the latest,
 // so a slow refreshAll can't overwrite a newer post-staging status.
 let statusSeq = 0
@@ -266,6 +336,25 @@ let prefetchRun = 0
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
 export const useStore = create<AppState>((set, get) => {
+  /** Bookmarked folders of a group's repositories, in group order. */
+  function groupPaths(group: RepoGroup): string[] {
+    return group.repoIds
+      .map((id) => get().repos.find((r) => r.id === id)?.path)
+      .filter((p): p is string => !!p)
+  }
+
+  /** Saves where each successful repository's group folder now is (none = bookmarked folder). */
+  async function saveGroupTrees(groupId: string, results: GroupRepoResult[], base?: string): Promise<void> {
+    const patch: Record<string, string | null> = {}
+    for (const r of results) {
+      const bm = get().repos.find((x) => samePath(x.path, r.path))
+      if (r.ok && bm) patch[bm.id] = r.worktreePath ?? null
+    }
+    if (!Object.keys(patch).length) return
+    await api.setGroupWorktrees(groupId, patch, base)
+    await get().loadGroups()
+  }
+
   /**
    * Records the active repository's on-screen data in the repo cache so the
    * next visit can paint it instantly. Only the auto-followed history is kept,
@@ -285,6 +374,7 @@ export const useStore = create<AppState>((set, get) => {
       remotes: s.remotes,
       tags: s.tags,
       submodules: s.submodules,
+      worktrees: s.worktrees,
       remoteTags: s.remoteTags,
       remoteTagsAt: prev?.remoteTagsAt ?? 0,
       at: prev?.at ?? 0,
@@ -314,9 +404,10 @@ export const useStore = create<AppState>((set, get) => {
       if (run !== prefetchRun) return
       const c = getCachedRepo(path)
       if (path === get().activeRepoPath || (c && Date.now() - c.at < PREFETCH_FRESH_MS)) continue
-      const [st, res] = await Promise.all([
+      const [st, res, wt] = await Promise.all([
         api.status(path),
-        api.snapshot(path, undefined, true, c?.logKey)
+        api.snapshot(path, undefined, true, c?.logKey),
+        api.worktrees(path)
       ])
       const snap = res.data as RepoSnapshot | undefined
       // The user may have opened it meanwhile; its live refresh owns the cache then.
@@ -332,11 +423,20 @@ export const useStore = create<AppState>((set, get) => {
         remotes: snap.remotes,
         tags: snap.tags,
         submodules: now?.submodules ?? [],
+        worktrees: wt.ok ? (wt.data as WorktreeInfo[]) : (now?.worktrees ?? []),
         remoteTags: now?.remoteTags ?? null,
         remoteTagsAt: now?.remoteTagsAt ?? 0,
         at: Date.now()
       })
     }
+  }
+
+  /** Publishes the active repository's worktree list. Failures just leave it empty. */
+  async function loadWorktrees(p: string): Promise<void> {
+    const wt = await api.worktrees(p)
+    if (get().activeRepoPath !== p) return
+    set({ worktrees: keep(get().worktrees, wt.ok ? (wt.data as WorktreeInfo[]) : []) })
+    remember(p)
   }
 
   /** Publishes fresh working-tree status, optionally re-loading the open diff. */
@@ -463,6 +563,7 @@ export const useStore = create<AppState>((set, get) => {
     tags: [],
     remoteTags: null,
     submodules: [],
+    worktrees: [],
     historyBranch: '',
     historyBranchAuto: true,
     historyQuery: '',
@@ -479,6 +580,7 @@ export const useStore = create<AppState>((set, get) => {
     lineSelection: null,
     commitDrafts: {},
     appendFeatureId: true,
+    shortcuts: resolveShortcuts(),
     loading: false,
     busy: null,
     error: null,
@@ -498,18 +600,34 @@ export const useStore = create<AppState>((set, get) => {
         : null
       // Undefined means the setting predates the checkbox: opt the user IN, as
       // the suffix has always been appended until now.
-      set({ repos, groups, activeGroupId, appendFeatureId: settings.appendFeatureId !== false })
+      set({
+        repos,
+        groups,
+        activeGroupId,
+        appendFeatureId: settings.appendFeatureId !== false,
+        shortcuts: resolveShortcuts(settings.shortcuts)
+      })
       if (repos.length) {
         // The last repo only wins when it is inside the restored group filter.
         const group = groups.find((g) => g.id === activeGroupId)
         const pool = group ? repos.filter((r) => group.repoIds.includes(r.id)) : repos
         const candidates = pool.length ? pool : repos
-        const last = candidates.find((r) => r.path === settings.lastRepoPath)
-        await get().selectRepo((last ?? candidates[0]).path)
+        const last = settings.lastRepoPath
+        const owner = candidates.find((r) => samePath(group?.worktrees?.[r.id], last)) ??
+          bookmarkFor({ repos: candidates, worktrees: [], activeRepoPath: null }, last ?? null)
+        const pick = owner ?? candidates[0]
+        const target = group && pool.length
+          ? group.worktrees?.[pick.id] ?? pick.path
+          : owner && last ? last : pick.path
+        await get().selectRepo(target)
       }
     },
 
-    selectRepo: async (path) => {
+    selectRepo: async (requested) => {
+      // A bookmark keeps its own spelling; anything else (a worktree git
+      // reported) is canonicalised so one folder never has two cache entries.
+      const path =
+        get().repos.find((r) => samePath(r.path, requested))?.path ?? canonicalPath(requested)
       // A repository seen before paints from the cache straight away; the
       // refresh below then replaces it with live data.
       const cached = getCachedRepo(path)
@@ -536,6 +654,11 @@ export const useStore = create<AppState>((set, get) => {
         tags: cached?.tags ?? [],
         remoteTags: cached?.remoteTags ?? null,
         submodules: cached?.submodules ?? [],
+        // Kept when moving between worktrees of one repository: the list is the
+        // same, and the Worktrees section and repo picker would flicker otherwise.
+        worktrees:
+          cached?.worktrees ??
+          (get().worktrees.some((w) => samePath(w.path, path)) ? get().worktrees : []),
         historyBranch: cached?.historyBranch ?? '',
         historyBranchAuto: true,
         historyQuery: '',
@@ -566,7 +689,7 @@ export const useStore = create<AppState>((set, get) => {
       await api.removeRepo(id)
       const repos = await api.listRepos()
       const removed = get().repos.find((r) => r.id === id)
-      const wasActive = removed && removed.path === get().activeRepoPath
+      const wasActive = bookmarkFor(get(), get().activeRepoPath)?.id === id
       const drafts = { ...get().commitDrafts }
       if (removed) {
         delete drafts[removed.path]
@@ -579,7 +702,8 @@ export const useStore = create<AppState>((set, get) => {
           // Stay inside the group filter when it still has members.
           const group = get().groups.find((g) => g.id === get().activeGroupId)
           const pool = group ? repos.filter((r) => group.repoIds.includes(r.id)) : repos
-          await get().selectRepo((pool[0] ?? repos[0]).path)
+          const next = pool[0]
+          await get().selectRepo(next ? group?.worktrees?.[next.id] ?? next.path : repos[0].path)
         } else
           set({
             activeRepoPath: null,
@@ -592,6 +716,7 @@ export const useStore = create<AppState>((set, get) => {
             tags: [],
             remoteTags: null,
             submodules: [],
+            worktrees: [],
             historyBranch: '',
             historyBranchAuto: true,
             historyQuery: '',
@@ -659,8 +784,12 @@ export const useStore = create<AppState>((set, get) => {
       // not a member, switch to the group's first repository.
       const group = get().groups.find((g) => g.id === id)
       const members = get().repos.filter((r) => group?.repoIds.includes(r.id))
-      if (members.length && !members.some((r) => r.path === get().activeRepoPath)) {
-        await get().selectRepo(members[0].path)
+      const current = bookmarkFor(get(), get().activeRepoPath)
+      const currentMember = members.find((r) => r.id === current?.id)
+      const member = currentMember ?? members[0]
+      const target = member && (group?.worktrees?.[member.id] ?? member.path)
+      if (target && !samePath(target, get().activeRepoPath)) {
+        await get().selectRepo(target)
       } else {
         void prefetchOthers()
       }
@@ -688,8 +817,8 @@ export const useStore = create<AppState>((set, get) => {
       }
     },
 
-    createGroupBranch: async (paths, base, branch) => {
-      set({ busy: `Creating ${branch}`, error: null })
+    createGroupBranch: async (paths, base, branch, groupId) => {
+      set({ busy: `Creating ${branch} worktrees`, error: null })
       try {
         const res = await api.createGroupBranch(paths, base, branch)
         if (!res.ok) {
@@ -699,10 +828,15 @@ export const useStore = create<AppState>((set, get) => {
         const results = res.data as GroupRepoResult[]
         const done = results.filter((r) => r.ok).length
         if (done === results.length) {
-          set({ toast: `Created ${branch} in ${done} repositor${done === 1 ? 'y' : 'ies'}` })
+          set({ toast: `Created ${branch} worktrees in ${done} repositor${done === 1 ? 'y' : 'ies'}` })
         }
-        const active = get().activeRepoPath
-        if (active && paths.includes(active)) await get().refreshAll()
+        if (groupId) await saveGroupTrees(groupId, results, base)
+        // Open the new worktree of the repository on screen.
+        const owner = bookmarkFor(get(), get().activeRepoPath)
+        const mine = results.find((r) => r.ok && r.worktreePath && samePath(r.path, owner?.path))
+        if (mine?.worktreePath && groupId && groupId === get().activeGroupId) {
+          await get().selectRepo(mine.worktreePath)
+        }
         return results
       } catch (e) {
         set({ error: String((e as Error)?.message || e) })
@@ -747,6 +881,7 @@ export const useStore = create<AppState>((set, get) => {
     },
 
     checkoutGroupBranch: async (paths, branch) => {
+      const group = get().activeGroupId
       set({ busy: `Checking out ${branch}`, error: null })
       try {
         const res = await api.checkoutGroupBranch(paths, branch)
@@ -760,7 +895,86 @@ export const useStore = create<AppState>((set, get) => {
           set({ toast: `Checked out ${branch} in ${done} repositor${done === 1 ? 'y' : 'ies'}` })
         }
         const active = get().activeRepoPath
-        if (active && paths.includes(active)) await get().refreshAll()
+        if (group) await saveGroupTrees(group, results)
+        const owner = bookmarkFor(get(), active)
+        const result = results.find((r) => r.ok && samePath(r.path, owner?.path))
+        if (result && group === get().activeGroupId) {
+          const target = result.worktreePath ?? result.path
+          if (samePath(active, target)) await get().refreshAll()
+          else await get().selectRepo(target)
+        }
+        return results
+      } catch (e) {
+        set({ error: String((e as Error)?.message || e) })
+        return null
+      } finally {
+        set({ busy: null })
+      }
+    },
+
+    checkGroupComplete: async (paths, base, branch, overrides, quiet) => {
+      // Quiet re-checks of single rows can overlap, so they leave the shared
+      // busy flag alone rather than clearing it under each other.
+      if (!quiet) set({ busy: 'Checking repositories', error: null })
+      try {
+        const res = await api.checkGroupComplete(paths, base, branch, overrides)
+        if (!res.ok) {
+          set({ error: res.error || 'Check failed' })
+          return null
+        }
+        return res.data as GroupRepoResult[]
+      } catch (e) {
+        set({ error: String((e as Error)?.message || e) })
+        return null
+      } finally {
+        if (!quiet) set({ busy: null })
+      }
+    },
+
+    completeGroup: async (group, base, branch, overrides, removeGroup, onProgress) => {
+      const paths = groupPaths(group)
+      // A worktree that is open here is about to be deleted: step back to its
+      // repository's bookmarked folder first.
+      const owner = bookmarkFor(get(), get().activeRepoPath)
+      if (owner && group.repoIds.includes(owner.id) && !samePath(owner.path, get().activeRepoPath)) {
+        await get().selectRepo(owner.path)
+      }
+      set({ error: null })
+      try {
+        // One repository per call, so the dialog can show each finish as it happens.
+        const results: GroupRepoResult[] = []
+        for (const [i, path] of paths.entries()) {
+          set({ busy: `Completing ${group.name} (${i + 1}/${paths.length})` })
+          onProgress?.(path, null)
+          const res = await api.completeGroup([path], base, branch, overrides)
+          const result: GroupRepoResult =
+            res.ok && res.data?.[0]
+              ? res.data[0]
+              : { path, ok: false, message: res.error || 'Complete failed' }
+          results.push(result)
+          onProgress?.(path, result)
+        }
+        // Forget the group's worktrees where they were removed.
+        const saved = get().groups.find((g) => g.id === group.id)?.worktrees ?? group.worktrees
+        const cleared = Object.keys(saved ?? {}).filter((id) => {
+          const bm = get().repos.find((r) => r.id === id)
+          return results.some((r) => r.ok && samePath(r.path, bm?.path))
+        })
+        if (cleared.length) {
+          await api.setGroupWorktrees(group.id, Object.fromEntries(cleared.map((id) => [id, null])))
+          await get().loadGroups()
+        }
+        const done = results.filter((r) => r.ok).length
+        if (done === results.length) {
+          if (removeGroup) await get().deleteGroup(group.id)
+          set({
+            toast: `Completed ${group.name} in ${done} repositor${done === 1 ? 'y' : 'ies'}${
+              removeGroup ? ' and removed the group' : ''
+            }`
+          })
+        }
+        const active = get().activeRepoPath
+        if (active && paths.some((p) => samePath(p, active))) await get().refreshAll()
         return results
       } catch (e) {
         set({ error: String((e as Error)?.message || e) })
@@ -787,6 +1001,7 @@ export const useStore = create<AppState>((set, get) => {
         })
         remember(p)
       })
+      void loadWorktrees(p)
       // Status is fetched on its own so the working copy paints as soon as it lands.
       const statusP = api.status(p).then((st) => {
         if (get().activeRepoPath !== p || seq !== statusSeq) return false
@@ -891,7 +1106,9 @@ export const useStore = create<AppState>((set, get) => {
         diffLoading: true,
         diff: null
       })
+      const selection = get().selectedFile
       const res = await api.commitFileDiff(p, hash, path)
+      if (get().selectedFile !== selection) return
       set({ diff: res.ok ? (res.data as FileDiff) : null, diffLoading: false })
       if (!res.ok) set({ error: res.error || 'Failed to load diff' })
     },
@@ -939,7 +1156,9 @@ export const useStore = create<AppState>((set, get) => {
         diffLoading: true,
         diff: null
       })
+      const selection = get().selectedFile
       const res = await api.compareFileDiff(p, cd.base, cd.target, path)
+      if (get().selectedFile !== selection) return
       set({ diff: res.ok ? (res.data as FileDiff) : null, diffLoading: false })
       if (!res.ok) set({ error: res.error || 'Failed to load diff' })
     },
@@ -1129,6 +1348,11 @@ export const useStore = create<AppState>((set, get) => {
       set({ commitDrafts: { ...get().commitDrafts, [p]: message } })
     },
 
+    setShortcuts: (shortcuts) => {
+      set({ shortcuts })
+      void api.setSettings({ shortcuts: shortcutOverrides(shortcuts) })
+    },
+
     setAppendFeatureId: (on) => {
       set({ appendFeatureId: on })
       void api.setSettings({ appendFeatureId: on })
@@ -1169,6 +1393,16 @@ export const useStore = create<AppState>((set, get) => {
     checkoutBranch: async (name) => {
       const p = get().activeRepoPath
       if (!p) return
+      // git refuses ("already checked out at …"); going to where it is checked
+      // out is what the user is after.
+      const elsewhere = get().branches.find(
+        (b) => !b.isRemote && b.name === name && !b.current && b.worktreePath
+      )?.worktreePath
+      if (elsewhere) {
+        await get().openWorktree(elsewhere)
+        set({ toast: `${name} is checked out in another worktree — opened it` })
+        return
+      }
       if (await runAction(`Checking out ${name}`, () => api.checkout(p, name)))
         await get().refreshAll()
     },
@@ -1330,6 +1564,96 @@ export const useStore = create<AppState>((set, get) => {
       if (!p) return
       if (await runAction(`Updating ${path}`, () => api.submoduleUpdate(p, true, [path])))
         await get().refreshAll()
+    },
+
+    openWorktree: async (path) => {
+      if (samePath(path, get().activeRepoPath)) return
+      const owner = bookmarkFor(get(), get().activeRepoPath)
+      const group = get().groups.find((g) => g.id === get().activeGroupId)
+      if (owner && group?.repoIds.includes(owner.id)) {
+        try {
+          await api.setGroupWorktrees(group.id, {
+            [owner.id]: samePath(path, owner.path) ? null : path
+          })
+          await get().loadGroups()
+        } catch (e) {
+          set({ error: `Could not save worktree selection: ${String(e)}` })
+          return
+        }
+      }
+      await get().selectRepo(path)
+    },
+
+    addWorktree: async (opts, open) => {
+      const p = get().activeRepoPath
+      if (!p) return false
+      const ok = await runAction('Creating worktree', () => api.addWorktree(p, opts))
+      if (!ok) return false
+      if (open) await get().openWorktree(opts.path)
+      else await get().refreshAll()
+      set({ toast: `Worktree created at ${opts.path}` })
+      return true
+    },
+
+    removeWorktree: async (wt, force, deleteBranch) => {
+      const p = get().activeRepoPath
+      if (!p || wt.main) return false
+      // Git can't remove the worktree it is running in, so step out to the
+      // main one first when removing the one on screen.
+      let cwd = p
+      if (samePath(wt.path, p)) {
+        const main = get().worktrees.find((w) => w.main)
+        if (!main) return false
+        const owner = bookmarkFor(get(), p)
+        await get().selectRepo(owner && !samePath(owner.path, wt.path) ? owner.path : main.path)
+        cwd = get().activeRepoPath ?? main.path
+      }
+      const ok = await runAction('Removing worktree', () => api.removeWorktree(cwd, wt.path, force))
+      if (ok) {
+        const stale = get().groups.filter((g) =>
+          Object.values(g.worktrees ?? {}).some((path) => samePath(path, wt.path))
+        )
+        for (const g of stale) {
+          const patch = Object.fromEntries(
+            Object.entries(g.worktrees ?? {})
+              .filter(([, path]) => samePath(path, wt.path))
+              .map(([id]) => [id, null])
+          )
+          await api.setGroupWorktrees(g.id, patch)
+        }
+        if (stale.length) await get().loadGroups()
+        dropCachedRepo(canonicalPath(wt.path))
+        if (deleteBranch) {
+          const { name, force: forceDelete } = deleteBranch
+          await runAction(`Deleting ${name}`, () => api.deleteBranch(cwd, name, forceDelete))
+        }
+        if (!get().error) set({ toast: 'Worktree removed' })
+      }
+      await get().refreshAll()
+      return ok
+    },
+
+    pruneWorktrees: async () => {
+      const p = get().activeRepoPath
+      if (!p) return
+      if (await runAction('Pruning worktrees', () => api.pruneWorktrees(p), 'Stale worktrees pruned'))
+        await get().refreshAll()
+    },
+
+    setWorktreeLocked: async (wt, locked) => {
+      const p = get().activeRepoPath
+      if (!p) return
+      const label = locked ? 'Locking worktree' : 'Unlocking worktree'
+      if (await runAction(label, () => api.lockWorktree(p, wt.path, locked)))
+        await loadWorktrees(p)
+    },
+
+    revealPath: async (path) => {
+      await runAction('Opening folder', () => api.revealInFileManager(path))
+    },
+
+    openTerminalAt: async (path) => {
+      await runAction('Opening terminal', () => api.openInTerminal(path))
     },
 
     revealInFileManager: async () => {

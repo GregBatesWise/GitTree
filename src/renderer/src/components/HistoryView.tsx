@@ -12,9 +12,11 @@ import { useStore } from '../store'
 import { buildGraph, LANE_COLORS, type GraphRow } from '../lib/graph'
 import { fullDate, relativeTime, shortDateTime } from '../lib/format'
 import { DiffViewer } from './DiffViewer'
-import { ContextMenu, type MenuItem } from './ContextMenu'
+import { ContextMenu, useFileMenu, type MenuItem } from './ContextMenu'
 import { Modal } from './Dialog'
 import { useResizable } from '../lib/useResizable'
+import { matchesShortcut } from '../lib/shortcuts'
+import { nextRowIndex } from '../lib/keys'
 import type { CommitDetail, CommitInfo, CompareDetail, FileChange, ResetMode } from '@shared/types'
 
 const ROW_H = 32
@@ -168,13 +170,61 @@ function statusLetter(status: FileChange['status']): string {
   }
 }
 
-function CommitMeta({ detail }: { detail: CommitDetail }) {
-  const selectCommitFile = useStore((s) => s.selectCommitFile)
+function HistoryFiles({ files, kind, fileMenu }: {
+  files: FileChange[]
+  kind: 'commit' | 'compare'
+  fileMenu?: (path: string) => MenuItem[]
+}) {
+  const { openMenu, menu } = useFileMenu()
   const selectedFile = useStore((s) => s.selectedFile)
+  const select = useStore((s) => kind === 'commit' ? s.selectCommitFile : s.selectCompareFile)
+  const shortcuts = useStore((s) => s.shortcuts)
+  const index = files.findIndex((f) => selectedFile?.kind === kind && selectedFile.path === f.path)
+  return (
+    <div
+      className="file-list"
+      tabIndex={files.length ? 0 : -1}
+      role="listbox"
+      aria-label="Changed files"
+      aria-activedescendant={index >= 0 ? `history-file-${index}` : undefined}
+      onKeyDown={(e) => {
+        const next = matchesShortcut(e.nativeEvent, shortcuts.nextFile)
+        if (!files.length || (!next && !matchesShortcut(e.nativeEvent, shortcuts.prevFile))) return
+        e.preventDefault()
+        const i = nextRowIndex(files.length, index, next)
+        if (i !== index) {
+          select(files[i].path)
+          e.currentTarget.children[i].scrollIntoView({ block: 'nearest' })
+        }
+      }}
+    >
+      {files.map((f, i) => (
+        <div
+          key={f.path}
+          id={`history-file-${i}`}
+          role="option"
+          aria-selected={i === index}
+          className={'file-row' + (i === index ? ' selected' : '')}
+          onClick={() => select(f.path)}
+          onContextMenu={(e) => openMenu(e, f.path, fileMenu?.(f.path))}
+          title={f.origPath ? `${f.origPath} → ${f.path}` : f.path}
+        >
+          <span className={'st ' + f.status}>{statusLetter(f.status)}</span>
+          <span className="path">{f.path}</span>
+        </div>
+      ))}
+      {menu}
+      {!files.length && <div className="side-empty">
+        {kind === 'commit' ? 'No file changes' : 'No differences between these commits'}
+      </div>}
+    </div>
+  )
+}
+
+function CommitMeta({ detail }: { detail: CommitDetail }) {
   const restoreFile = useStore((s) => s.restoreFileFromCommit)
   const externalDiff = useStore((s) => s.externalDiffCommit)
   const openFile = useStore((s) => s.openFile)
-  const [menu, setMenu] = useState<{ x: number; y: number; path: string } | null>(null)
   const c = detail.commit
 
   const fileMenu = (path: string): MenuItem[] => [
@@ -221,37 +271,12 @@ function CommitMeta({ detail }: { detail: CommitDetail }) {
         )}
         {c.body && <div className="detail-body">{c.body}</div>}
       </div>
-      <div className="file-list">
-        {detail.files.map((f) => {
-          const active = selectedFile?.kind === 'commit' && selectedFile.path === f.path
-          return (
-            <div
-              key={f.path}
-              className={'file-row' + (active ? ' selected' : '')}
-              onClick={() => selectCommitFile(f.path)}
-              onContextMenu={(e) => {
-                e.preventDefault()
-                setMenu({ x: e.clientX, y: e.clientY, path: f.path })
-              }}
-              title={f.origPath ? `${f.origPath} → ${f.path}` : f.path}
-            >
-              <span className={'st ' + f.status}>{statusLetter(f.status)}</span>
-              <span className="path">{f.path}</span>
-            </div>
-          )
-        })}
-        {!detail.files.length && <div className="side-empty">No file changes</div>}
-      </div>
-      {menu && (
-        <ContextMenu x={menu.x} y={menu.y} items={fileMenu(menu.path)} onClose={() => setMenu(null)} />
-      )}
+      <HistoryFiles files={detail.files} kind="commit" fileMenu={fileMenu} />
     </>
   )
 }
 
 function CompareMeta({ detail }: { detail: CompareDetail }) {
-  const selectCompareFile = useStore((s) => s.selectCompareFile)
-  const selectedFile = useStore((s) => s.selectedFile)
   const commits = useStore((s) => s.commits)
   const base = commits.find((c) => c.hash === detail.base)
   const target = commits.find((c) => c.hash === detail.target)
@@ -273,25 +298,7 @@ function CompareMeta({ detail }: { detail: CompareDetail }) {
           {detail.files.length} file{detail.files.length === 1 ? '' : 's'} changed
         </div>
       </div>
-      <div className="file-list">
-        {detail.files.map((f) => {
-          const active = selectedFile?.kind === 'compare' && selectedFile.path === f.path
-          return (
-            <div
-              key={f.path}
-              className={'file-row' + (active ? ' selected' : '')}
-              onClick={() => selectCompareFile(f.path)}
-              title={f.origPath ? `${f.origPath} \u2192 ${f.path}` : f.path}
-            >
-              <span className={'st ' + f.status}>{statusLetter(f.status)}</span>
-              <span className="path">{f.path}</span>
-            </div>
-          )
-        })}
-        {!detail.files.length && (
-          <div className="side-empty">No differences between these commits</div>
-        )}
-      </div>
+      <HistoryFiles files={detail.files} kind="compare" />
     </>
   )
 }
@@ -350,10 +357,16 @@ export function HistoryView() {
     [toggleCompareCommit, selectCommit]
   )
 
-  const onRowMenu = useCallback((e: MouseEvent, hash: string): void => {
-    e.preventDefault()
-    setMenu({ x: e.clientX, y: e.clientY, hash })
-  }, [])
+  const onRowMenu = useCallback(
+    (e: MouseEvent, hash: string): void => {
+      e.preventDefault()
+      // The menu acts on the row under the mouse, so show that commit too —
+      // unless it is already part of the selection or comparison.
+      if (hash !== selected && hash !== compareCommit) void selectCommit(hash)
+      setMenu({ x: e.clientX, y: e.clientY, hash })
+    },
+    [selected, compareCommit, selectCommit]
+  )
 
   const filtered = useMemo(() => {
     const q = historyQuery.trim().toLowerCase()

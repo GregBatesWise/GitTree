@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import { baseName } from '@shared/paths'
+import { useStore } from '../store'
 
 export interface MenuItem {
   label?: string
@@ -13,6 +15,21 @@ interface ContextMenuProps {
   y: number
   items: MenuItem[]
   onClose: () => void
+}
+
+export function useFileMenu() {
+  const copyText = useStore((s) => s.copyText)
+  const [menu, setMenu] = useState<ContextMenuProps | null>(null)
+  const openMenu = (e: MouseEvent, path: string, items: MenuItem[] = []): void => {
+    e.preventDefault()
+    setMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [...items, { label: 'Copy File Name', onClick: () => copyText(baseName(path)) }],
+      onClose: () => setMenu(null)
+    })
+  }
+  return { openMenu, menu: menu && <ContextMenu {...menu} /> }
 }
 
 export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {

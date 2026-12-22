@@ -10,7 +10,8 @@ import type {
   StatusResult,
   SubmoduleInfo,
   SubmoduleState,
-  TagInfo
+  TagInfo,
+  WorktreeInfo
 } from '../../shared/types'
 
 const SEP = '\x1f' // unit separator
@@ -163,7 +164,7 @@ export function parseBranches(raw: string): BranchInfo[] {
   const out: BranchInfo[] = []
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue
-    const [head, refname, short, upstream, track] = line.split('\t')
+    const [head, refname, short, upstream, track, worktreePath] = line.split('\t')
     const isRemote = refname.startsWith('refs/remotes/')
     if (isRemote && short.endsWith('/HEAD')) continue
     let ahead = 0
@@ -185,8 +186,49 @@ export function parseBranches(raw: string): BranchInfo[] {
       ahead,
       behind,
       isRemote,
-      gone
+      gone,
+      worktreePath: (!isRemote && worktreePath) || null
     })
+  }
+  return out
+}
+
+/**
+ * `git worktree list --porcelain`: one blank-line-separated block per working
+ * tree, the main one first. `current` and `changes` are left for the caller.
+ */
+export function parseWorktrees(raw: string): WorktreeInfo[] {
+  const out: WorktreeInfo[] = []
+  for (const block of raw.replace(/\r/g, '').split(/\n\n+/)) {
+    const lines = block.split('\n').filter(Boolean)
+    if (!lines[0]?.startsWith('worktree ')) continue
+    const wt: WorktreeInfo = {
+      path: lines[0].slice('worktree '.length),
+      head: null,
+      branch: null,
+      detached: false,
+      bare: false,
+      main: out.length === 0,
+      current: false,
+      locked: false,
+      lockReason: null,
+      prunable: false,
+      changes: null
+    }
+    for (const line of lines.slice(1)) {
+      const sp = line.indexOf(' ')
+      const key = sp < 0 ? line : line.slice(0, sp)
+      const value = sp < 0 ? '' : line.slice(sp + 1)
+      if (key === 'HEAD') wt.head = /^0+$/.test(value) ? null : value
+      else if (key === 'branch') wt.branch = value.replace(/^refs\/heads\//, '')
+      else if (key === 'detached') wt.detached = true
+      else if (key === 'bare') wt.bare = true
+      else if (key === 'locked') {
+        wt.locked = true
+        wt.lockReason = value || null
+      } else if (key === 'prunable') wt.prunable = true
+    }
+    out.push(wt)
   }
   return out
 }
@@ -252,6 +294,7 @@ export const REFS_FORMAT =
     '%(HEAD)',
     '%(upstream:short)',
     '%(upstream:track)',
+    '%(worktreepath)',
     TAG_FORMAT
   ].join(SEP) + REC
 
@@ -275,12 +318,12 @@ export function parseRefs(raw: string): ParsedRefs {
     rec = rec.replace(/^\n/, '')
     if (!rec) continue
     const f = rec.split(SEP)
-    if (f.length < 12) continue
-    const [refname, objectname, head, upstream, track] = f
-    const tagFields = f.slice(5)
+    if (f.length < 13) continue
+    const [refname, objectname, head, upstream, track, worktreePath] = f
+    const tagFields = f.slice(6)
     refs.push({ refname, short: tagFields[0], objectname })
     if (refname.startsWith('refs/heads/') || refname.startsWith('refs/remotes/')) {
-      branchLines.push([head, refname, tagFields[0], upstream, track].join('\t'))
+      branchLines.push([head, refname, tagFields[0], upstream, track, worktreePath].join('\t'))
     } else if (refname.startsWith('refs/tags/')) {
       // Subjects may contain anything but newlines, so a line per tag is safe.
       tagLines.push(tagFields.join(SEP))

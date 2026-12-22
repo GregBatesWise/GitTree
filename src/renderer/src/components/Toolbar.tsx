@@ -1,11 +1,14 @@
 import { useState, type ReactNode } from 'react'
-import { useStore } from '../store'
+import { bookmarkFor, useStore } from '../store'
 import { Modal } from './Dialog'
 import { GroupCheckoutDialog } from './GroupCheckoutDialog'
 import { GroupCleanDialog } from './GroupCleanDialog'
+import { GroupCompleteDialog } from './GroupCompleteDialog'
+import { GroupReviewDialog } from './GroupReviewDialog'
 import { GroupPicker } from './GroupPicker'
 import { GroupsDialog } from './GroupsDialog'
 import { RepoPicker } from './RepoPicker'
+import { ShortcutsDialog } from './ShortcutsDialog'
 
 function NewBranchDialog({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState('')
@@ -211,6 +214,9 @@ export function Toolbar() {
   const [groupsOpen, setGroupsOpen] = useState(false)
   const [checkoutOpen, setCheckoutOpen] = useState(false)
   const [cleanOpen, setCleanOpen] = useState(false)
+  const [completeOpen, setCompleteOpen] = useState(false)
+  const [reviewOpen, setReviewOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
 
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? null
   const hasRepo = !!active
@@ -218,7 +224,7 @@ export function Toolbar() {
   const behind = status?.behind ?? 0
   const noUpstream = !!(hasRepo && status && status.branch && !status.upstream)
   const disabled = !hasRepo || !!busy
-  const repoName = repos.find((r) => r.path === active)?.name
+  const repoName = useStore((s) => bookmarkFor(s, s.activeRepoPath))?.name
   const reviewPrompt =
     repoName && status?.branch ? `/code-review branch ${status.branch} on ${repoName}` : null
 
@@ -253,12 +259,29 @@ export function Toolbar() {
           title={`Confirm every repository in "${activeGroup.name}" has no local changes and nothing unpushed`}
         />
       )}
+      {activeGroup && (
+        <TBtn
+          icon="≡"
+          label="Review group"
+          onClick={() => setReviewOpen(true)}
+          title={`Review committed changes across "${activeGroup.name}"`}
+        />
+      )}
+      {activeGroup && (
+        <TBtn
+          icon="⚐"
+          label="Complete"
+          disabled={!!busy}
+          onClick={() => setCompleteOpen(true)}
+          title={`Finish "${activeGroup.name}" once merged: remove its worktrees, move folders on the feature branch to the pulled base branch, delete the feature branch, then the group`}
+        />
+      )}
       <TBtn
         icon="❯"
         label="Terminal"
         disabled={!hasRepo}
         onClick={() => openInTerminal()}
-        title="Open this repository in a terminal"
+        title={active ? `Open terminal in ${active}` : 'Open this repository in a terminal'}
       />
       <TBtn
         icon="🗁"
@@ -342,6 +365,12 @@ export function Toolbar() {
         title="Toggle view"
       />
       <TBtn icon="⟲" label="Refresh" disabled={disabled} onClick={() => refresh()} title="Refresh" />
+      <TBtn
+        icon="⌨"
+        label="Shortcuts"
+        onClick={() => setShortcutsOpen(true)}
+        title="Change keyboard shortcuts"
+      />
 
       {branchOpen && <NewBranchDialog onClose={() => setBranchOpen(false)} />}
       {tagOpen && <NewTagDialog onClose={() => setTagOpen(false)} />}
@@ -353,6 +382,13 @@ export function Toolbar() {
       {cleanOpen && activeGroup && (
         <GroupCleanDialog group={activeGroup} onClose={() => setCleanOpen(false)} />
       )}
+      {reviewOpen && activeGroup && (
+        <GroupReviewDialog key={activeGroup.id} group={activeGroup} onClose={() => setReviewOpen(false)} />
+      )}
+      {completeOpen && activeGroup && (
+        <GroupCompleteDialog group={activeGroup} onClose={() => setCompleteOpen(false)} />
+      )}
+      {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
     </div>
   )
 }

@@ -18,7 +18,7 @@ export function GroupBranchDialog({ group, onClose }: { group: RepoGroup; onClos
   const busy = useStore((s) => s.busy)
   const checkGroupBranch = useStore((s) => s.checkGroupBranch)
   const createGroupBranch = useStore((s) => s.createGroupBranch)
-  const [base, setBase] = useState('vnext')
+  const [base, setBase] = useState(group.reviewBase ?? 'vnext')
   const [branch, setBranch] = useState(toBranchName(group.name))
   const [checks, setChecks] = useState<GroupRepoResult[] | null>(null)
   const [results, setResults] = useState<GroupRepoResult[] | null>(null)
@@ -49,7 +49,7 @@ export function GroupBranchDialog({ group, onClose }: { group: RepoGroup; onClos
   }
 
   const create = async (): Promise<void> => {
-    const res = await createGroupBranch(paths, trimmedBase, trimmedBranch)
+    const res = await createGroupBranch(paths, trimmedBase, trimmedBranch, group.id)
     if (!res) return
     if (res.every((r) => r.ok)) {
       onClose()
@@ -72,16 +72,18 @@ export function GroupBranchDialog({ group, onClose }: { group: RepoGroup; onClos
             Check repositories
           </button>
           <button className="btn btn-primary" disabled={!canCreate} onClick={create}>
-            Create branch
+            Create worktrees
           </button>
         </>
       }
     >
       <div className="group-flow">
         <p className="group-flow-summary">
-          In each of the {paths.length} repositor{paths.length === 1 ? 'y' : 'ies'} in this group:
-          check out <code>{trimmedBase || '…'}</code>, pull (fast-forward only), then create{' '}
-          <code>{trimmedBranch || '…'}</code>.
+          Give this group its own worktree in each of the {paths.length} repositor
+          {paths.length === 1 ? 'y' : 'ies'}: fetch, then create <code>{trimmedBranch || '…'}</code>{' '}
+          from the latest <code>{trimmedBase || '…'}</code> in a new folder at{' '}
+          <code>{'<repos folder>\\.worktrees\\'}{trimmedBranch || '…'}{'\\<repo>'}</code>. Your
+          existing folders are left exactly as they are, and selecting this group opens its worktrees.
         </p>
 
         <div className="group-flow-fields">
@@ -127,7 +129,7 @@ export function GroupBranchDialog({ group, onClose }: { group: RepoGroup; onClos
                   results ? 'failed' : 'blocked'
                 } — nothing else has been changed.`
               : results
-                ? `Created "${trimmedBranch}" in all ${rows.length} repositories.`
+                ? `Created "${trimmedBranch}" worktrees in all ${rows.length} repositories.`
                 : `All ${rows.length} repositories are ready.`}
           </div>
         )}

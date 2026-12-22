@@ -5,9 +5,11 @@ import {
   type DragEvent as ReactDragEvent,
   type ReactNode
 } from 'react'
-import { useStore } from '../store'
+import { bookmarkFor, useStore } from '../store'
 import { Modal } from './Dialog'
-import type { RepoBookmark } from '@shared/types'
+import { getCachedRepo } from '../lib/repoCache'
+import { baseName, samePath } from '@shared/paths'
+import type { RepoBookmark, WorktreeInfo } from '@shared/types'
 
 function RemoveRepoDialog({ repo, onClose }: { repo: RepoBookmark; onClose: () => void }) {
   const removeRepo = useStore((s) => s.removeRepo)
@@ -113,7 +115,13 @@ export function RepoPicker() {
   const [dragId, setDragId] = useState<string | null>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
 
-  const activeRepo = repos.find((r) => r.path === active)
+  const activeRepo = useStore((s) => bookmarkFor(s, s.activeRepoPath))
+  const worktrees = useStore((s) => s.worktrees)
+  // Set when the open folder is a worktree reached through its repository's bookmark.
+  const activeWorktree =
+    activeRepo && !samePath(activeRepo.path, active)
+      ? worktrees.find((w) => samePath(w.path, active))
+      : undefined
   // With a group selected in the toolbar filter the menu lists only its
   // members; with All repos it is one flat, ungrouped list.
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? null
@@ -129,7 +137,8 @@ export function RepoPicker() {
 
   const pick = (repo: RepoBookmark): void => {
     setOpen(false)
-    if (repo.path !== active) selectRepo(repo.path)
+    const target = activeGroup?.worktrees?.[repo.id] ?? repo.path
+    if (!samePath(target, active)) selectRepo(target)
   }
 
   useEffect(() => {
@@ -177,7 +186,7 @@ export function RepoPicker() {
     <RepoRow
       key={repo.id}
       repo={repo}
-      current={repo.path === active}
+      current={repo.id === activeRepo?.id}
       dragging={dragId === repo.id}
       onSelect={() => pick(repo)}
       onRemove={() => setRemoving(repo)}

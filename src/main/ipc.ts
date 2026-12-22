@@ -1,13 +1,16 @@
 import { ipcMain, dialog, shell, clipboard, BrowserWindow } from 'electron'
 import { spawn } from 'node:child_process'
+import { readFile, realpath } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { CH } from '../shared/channels'
 import type {
+  AddWorktreeOptions,
   ApplyPatchOptions,
   AppSettings,
   FetchOptions,
   GitResult,
+  GroupCompleteOverride,
   PullOptions,
   PushOptions,
   ResetMode
@@ -45,8 +48,8 @@ function openTerminal(cwd: string): Promise<void> {
   const candidates =
     process.platform === 'win32'
       ? [
-          { cmd: 'wt.exe', args: ['-d', cwd] },
-          { cmd: 'cmd.exe', args: ['/c', 'start', '', 'cmd.exe'] }
+          { cmd: 'wt.exe', args: ['new-tab', '--startingDirectory', cwd] },
+          { cmd: 'cmd.exe', args: ['/c', 'start', '', '/D', cwd, 'cmd.exe'] }
         ]
       : process.platform === 'darwin'
         ? [{ cmd: 'open', args: ['-a', 'Terminal', cwd] }]
@@ -63,10 +66,13 @@ function openTerminal(cwd: string): Promise<void> {
         reject(new Error('No terminal emulator was found'))
         return
       }
+      trace(`[terminal] ${candidates[i].cmd} ${candidates[i].args.join(' ')}`)
       const child = spawn(candidates[i].cmd, candidates[i].args, {
         cwd,
         detached: true,
-        stdio: 'ignore'
+        stdio: 'ignore',
+        // Git Bash login shells cd to $HOME unless told to stay where they start.
+        env: { ...process.env, CHERE_INVOKING: '1' }
       })
       child.once('error', () => tryAt(i + 1))
       child.once('spawn', () => {
@@ -96,17 +102,33 @@ const NOTEPADPP_PATHS = [
   'C:\\Program Files (x86)\\Notepad++\\notepad++.exe'
 ]
 
-/** Opens a repository file in Notepad++, or the OS default handler if it is not installed. */
-async function openFileInEditor(cwd: string, file: string): Promise<void> {
+function workingFilePath(cwd: string, file: string): string {
   const full = resolve(cwd, file)
   // The path comes from the renderer, so never let it escape the repository.
   const rel = relative(cwd, full)
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
-    throw new Error(`Refusing to open a path outside the repository: ${file}`)
+    throw new Error(`Refusing to access a path outside the repository: ${file}`)
   }
   if (!existsSync(full)) {
     throw new Error(`"${file}" does not exist in the working copy.`)
   }
+  return full
+}
+
+async function copyFileContents(cwd: string, file: string): Promise<void> {
+  const full = await realpath(workingFilePath(cwd, file))
+  // Check the resolved target too, in case the checkout contains a symlink.
+  const bytes = await readFile(workingFilePath(await realpath(cwd), full))
+  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8'
+  const text = new TextDecoder(encoding, { fatal: true }).decode(bytes)
+  if (text.includes('\0')) throw new Error(`Cannot copy binary file "${file}" as text.`)
+  clipboard.writeText(text)
+}
+
+/** Opens a repository file in Notepad++, or the OS default handler if it is not installed. */
+async function openFileInEditor(cwd: string, file: string): Promise<void> {
+  const full = workingFilePath(cwd, file)
   if (process.platform === 'win32') {
     const exe = NOTEPADPP_PATHS.find((p) => existsSync(p))
     if (exe) {
@@ -178,6 +200,11 @@ async function openMergeTool(cwd: string, file: string): Promise<void> {
 }
 
 export function registerIpc(): void {
+  if (process.platform === 'win32') {
+    ipcMain.on(CH.taskbarActivity, (event, active: boolean) => {
+      BrowserWindow.fromWebContents(event.sender)?.setProgressBar(active ? 2 : -1)
+    })
+  }
   if (TRACE) traceIpcHandlers()
   ipcMain.handle(CH.reposList, () => store.listRepos())
 
@@ -204,6 +231,9 @@ export function registerIpc(): void {
   ipcMain.handle(CH.groupSetFeatureId, (_e, id: string, featureId: string) =>
     store.setGroupFeatureId(id, featureId)
   )
+  ipcMain.handle(CH.groupSetWorktrees, (_e, id: string, patch: Record<string, string | null>, base?: string) =>
+    store.setGroupWorktrees(id, patch, base)
+  )
   ipcMain.handle(CH.groupBranchCheck, (_e, paths: string[], base: string, branch: string) =>
     wrap(() => repo.checkGroupBranch(paths, base, branch))
   )
@@ -218,6 +248,16 @@ export function registerIpc(): void {
   )
   ipcMain.handle(CH.groupCheckoutRun, (_e, paths: string[], branch: string) =>
     wrap(() => repo.checkoutGroupBranch(paths, branch))
+  )
+  ipcMain.handle(
+    CH.groupCompleteCheck,
+    (_e, paths: string[], base: string, branch: string, overrides: Record<string, GroupCompleteOverride>) =>
+      wrap(() => repo.checkGroupComplete(paths, base, branch, overrides ?? {}))
+  )
+  ipcMain.handle(
+    CH.groupCompleteRun,
+    (_e, paths: string[], base: string, branch: string, overrides: Record<string, GroupCompleteOverride>) =>
+      wrap(() => repo.completeGroup(paths, base, branch, overrides ?? {}))
   )
 
   ipcMain.handle(CH.settingsGet, () => store.getSettings())
@@ -243,6 +283,9 @@ export function registerIpc(): void {
   ipcMain.handle(CH.openFile, (_e, p: string, file: string) =>
     wrap(() => openFileInEditor(p, file))
   )
+  ipcMain.handle(CH.copyFileContents, (_e, p: string, file: string) =>
+    wrap(() => copyFileContents(p, file))
+  )
 
   ipcMain.handle(CH.status, (_e, p: string) => wrap(() => repo.status(p)))
   ipcMain.handle(
@@ -261,6 +304,19 @@ export function registerIpc(): void {
   ipcMain.handle(CH.remotes, (_e, p: string) => wrap(() => repo.remotes(p)))
   ipcMain.handle(CH.tags, (_e, p: string) => wrap(() => repo.tags(p)))
   ipcMain.handle(CH.submodules, (_e, p: string) => wrap(() => repo.submodules(p)))
+  ipcMain.handle(CH.worktrees, (_e, p: string) => wrap(() => repo.worktrees(p)))
+  ipcMain.handle(CH.worktreeAdd, (_e, p: string, opts: AddWorktreeOptions) =>
+    wrap(() => repo.addWorktree(p, opts))
+  )
+  ipcMain.handle(CH.worktreeRemove, (_e, p: string, target: string, force: boolean) =>
+    wrap(() => repo.removeWorktree(p, target, force))
+  )
+  ipcMain.handle(CH.worktreePrune, (_e, p: string) => wrap(() => repo.pruneWorktrees(p)))
+  ipcMain.handle(
+    CH.worktreeLock,
+    (_e, p: string, target: string, lock: boolean, reason?: string) =>
+      wrap(() => repo.lockWorktree(p, target, lock, reason))
+  )
 
   ipcMain.handle(
     CH.diffWorking,
@@ -273,13 +329,16 @@ export function registerIpc(): void {
   ipcMain.handle(CH.commitFileDiff, (_e, p: string, hash: string, file: string) =>
     wrap(() => repo.commitFileDiff(p, hash, file))
   )
+  ipcMain.handle(CH.reviewFiles, (_e, p: string, base: string) =>
+    wrap(() => repo.reviewDetail(p, base))
+  )
   ipcMain.handle(CH.compareFiles, (_e, p: string, base: string, target: string) =>
     wrap(() => repo.compareDetail(p, base, target))
   )
   ipcMain.handle(
     CH.compareFileDiff,
-    (_e, p: string, base: string, target: string, file: string) =>
-      wrap(() => repo.compareFileDiff(p, base, target, file))
+    (_e, p: string, base: string, target: string, file: string, origPath?: string) =>
+      wrap(() => repo.compareFileDiff(p, base, target, file, origPath))
   )
 
   ipcMain.handle(CH.stashFiles, (_e, p: string, ref: string) =>

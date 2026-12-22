@@ -1,6 +1,7 @@
 import { useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { activeLineSelection, useStore } from '../store'
-import type { DiffLine, DiffLineType } from '@shared/types'
+import type { DiffLine, DiffLineType, FileDiff } from '@shared/types'
+import { useFileMenu } from './ContextMenu'
 import { buildHunkPatch } from '../lib/patch'
 import { ConfirmDialog } from './Dialog'
 
@@ -15,14 +16,22 @@ function isPickable(l: DiffLine): boolean {
   return l.type === 'add' || l.type === 'del'
 }
 
-export function DiffViewer() {
-  const diff = useStore((s) => s.diff)
-  const loading = useStore((s) => s.diffLoading)
-  const sel = useStore((s) => s.selectedFile)
+interface ReviewDiffProps {
+  path: string
+  diff: FileDiff | null
+  onContextMenu: (e: ReactMouseEvent) => void
+}
+
+export function DiffViewer({ review }: { review?: ReviewDiffProps }) {
+  const { openMenu, menu } = useFileMenu()
+  const diff = useStore((s) => review ? review.diff : s.diff)
+  const loading = useStore((s) => review ? !review.diff : s.diffLoading)
+  const selected = useStore((s) => s.selectedFile)
+  const sel = review ? { kind: 'compare', path: review.path, staged: false, untracked: false } : selected
   const stageHunk = useStore((s) => s.stageHunk)
   const unstageHunk = useStore((s) => s.unstageHunk)
   const discardHunk = useStore((s) => s.discardHunk)
-  const lineSel = useStore(activeLineSelection)
+  const lineSel = useStore((s) => review ? null : activeLineSelection(s))
   const setLineSel = useStore((s) => s.setLineSelection)
   const applyLines = useStore((s) => s.applyLineSelection)
   const discardLines = useStore((s) => s.discardLineSelection)
@@ -90,7 +99,9 @@ export function DiffViewer() {
 
   return (
     <div className="diff">
-      <div className="diff-header" title={diff?.path ?? sel.path}>
+      {menu}
+      <div className="diff-header" title={diff?.path ?? sel.path}
+        onContextMenu={review?.onContextMenu ?? ((e) => openMenu(e, sel.path))}>
         {diff?.path ?? sel.path}
       </div>
       <div className="diff-scroll">

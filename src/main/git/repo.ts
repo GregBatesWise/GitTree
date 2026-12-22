@@ -1,7 +1,7 @@
 import { promises as fs, watch, type FSWatcher } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { dirname, join, isAbsolute, resolve } from 'node:path'
+import { basename, dirname, join, isAbsolute, resolve } from 'node:path'
 import { runGit, gitOk, onRepoWrite } from './run'
 import * as P from './parsers'
 import type {
@@ -10,8 +10,11 @@ import type {
   CommitDetail,
   CommitInfo,
   CompareDetail,
+  ReviewDetail,
   FetchOptions,
   FileDiff,
+  GroupCompleteFix,
+  GroupCompleteOverride,
   GroupRepoResult,
   PullOptions,
   PushOptions,
@@ -22,8 +25,11 @@ import type {
   StashInfo,
   StatusResult,
   SubmoduleInfo,
-  TagInfo
+  TagInfo,
+  AddWorktreeOptions,
+  WorktreeInfo
 } from '../../shared/types'
+import { samePath } from '../../shared/paths'
 
 export async function isGitRepo(path: string): Promise<boolean> {
   const res = await runGit(path, ['rev-parse', '--is-inside-work-tree'])
@@ -87,28 +93,54 @@ interface Refs {
   readAt: number
 }
 
-const gitDirs = new Map<string, Promise<string | null>>()
+interface GitDirs {
+  /** This working tree's own git dir: HEAD, index, MERGE_MSG. */
+  dir: string
+  /** Shared by every worktree of the repository: refs, packed-refs, config, stash. */
+  common: string
+}
 
-/** The `.git` directory for `path`, or null when it isn't a plain directory (linked worktree). */
-function gitDir(path: string): Promise<string | null> {
-  let found = gitDirs.get(path)
+const gitDirCache = new Map<string, Promise<GitDirs | null>>()
+
+/**
+ * The git directories for `path`, found without spawning git. In a linked
+ * worktree `.git` is a file pointing at `<common>/worktrees/<name>`, which in
+ * turn names the common dir in its `commondir` file.
+ */
+function gitDirs(path: string): Promise<GitDirs | null> {
+  let found = gitDirCache.get(path)
   if (!found) {
     found = (async () => {
       const top = await topLevel(path)
       if (!top) return null
       try {
-        const dir = join(top, '.git')
-        return (await fs.stat(dir)).isDirectory() ? dir : null
+        const dotGit = join(top, '.git')
+        if ((await fs.stat(dotGit)).isDirectory()) return { dir: dotGit, common: dotGit }
+        const m = /^gitdir:\s*(.+?)\s*$/m.exec(await fs.readFile(dotGit, 'utf8'))
+        if (!m) return null
+        const dir = resolve(top, m[1])
+        let common = dir
+        try {
+          common = resolve(dir, (await fs.readFile(join(dir, 'commondir'), 'utf8')).trim())
+        } catch {
+          // No commondir: a submodule's gitfile, whose dir holds everything.
+        }
+        return { dir, common }
       } catch {
         return null
       }
     })()
-    gitDirs.set(path, found)
-    void found.then((dir) => {
-      if (!dir) gitDirs.delete(path)
+    gitDirCache.set(path, found)
+    void found.then((dirs) => {
+      if (!dirs) gitDirCache.delete(path)
     })
   }
   return found
+}
+
+/** The working tree's own git dir (where HEAD and MERGE_MSG live), or null. */
+async function gitDir(path: string): Promise<string | null> {
+  return (await gitDirs(path))?.dir ?? null
 }
 
 /** HEAD's symbolic ref (null when detached) and, when detached, its commit. */
@@ -185,6 +217,14 @@ const lastRefs = new Map<string, Refs>()
 
 function isRefFile(name: string): boolean {
   const n = name.replace(/\\/g, '/')
+  if (n.startsWith('worktrees/')) {
+    // A worktree's HEAD decides which branches show as checked out elsewhere
+    // (and, for a linked worktree, is its own HEAD); adding, removing or
+    // locking one changes the worktree list. Its index churns constantly, so
+    // nothing else under it counts.
+    const rest = n.slice('worktrees/'.length)
+    return !rest.includes('/') || /^[^/]+\/(HEAD|locked|gitdir)$/.test(rest)
+  }
   return (
     n === 'HEAD' ||
     n === 'packed-refs' ||
@@ -231,13 +271,14 @@ onRepoWrite((cwd) => {
 
 /** The repository's refs, re-read only when the watcher saw something change. */
 async function currentRefs(path: string): Promise<Refs> {
-  const dir = await gitDir(path)
-  const w = dir ? watchRefs(path, dir) : null
+  const dirs = await gitDirs(path)
+  // Watching the common dir sees every worktree's HEAD as well as the shared refs.
+  const w = dirs ? watchRefs(path, dirs.common) : null
   const last = lastRefs.get(path)
   if (w && !w.dirty && last && Date.now() - last.readAt < REFS_MAX_AGE_MS) return last
   if (w) w.dirty = false
   try {
-    const refs = await readRefs(path, dir)
+    const refs = await readRefs(path, dirs?.dir ?? null)
     if (w && watches.get(path) === w) lastRefs.set(path, refs)
     return refs
   } catch (e) {
@@ -276,14 +317,14 @@ function topLevel(path: string): Promise<string | null> {
 
 /**
  * Identifies the current contents of the repository's config file, or null
- * when it can't be located cheaply (e.g. a linked worktree, whose `.git` is a
- * file). Remotes live there, so it versions the remote list.
+ * when it can't be located cheaply. Remotes live there, so it versions the
+ * remote list. Linked worktrees share the main repository's config.
  */
 async function configStamp(path: string): Promise<string | null> {
-  const top = await topLevel(path)
-  if (!top) return null
+  const dirs = await gitDirs(path)
+  if (!dirs) return null
   try {
-    const st = await fs.stat(join(top, '.git', 'config'))
+    const st = await fs.stat(join(dirs.common, 'config'))
     return `${st.mtimeMs}:${st.size}`
   } catch {
     return null
@@ -359,7 +400,7 @@ async function stashesWithRefs(path: string, refs: Refs): Promise<StashInfo[]> {
     stashCaches.delete(path)
     return []
   }
-  const dir = await gitDir(path)
+  const dir = (await gitDirs(path))?.common
   if (!dir) return stashes(path)
   let stamp = refs.stashOid
   try {
@@ -503,7 +544,8 @@ export async function branches(path: string): Promise<BranchInfo[]> {
     '%(refname)',
     '%(refname:short)',
     '%(upstream:short)',
-    '%(upstream:track)'
+    '%(upstream:track)',
+    '%(worktreepath)'
   ].join('\t')
   const res = await gitOk(path, ['for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes'])
   return P.parseBranches(res.stdout)
@@ -595,12 +637,20 @@ export async function commitFileDiff(
   return P.parseDiff(file, res.stdout)
 }
 
+export async function reviewDetail(path: string, base: string): Promise<ReviewDetail> {
+  const baseRef = await groupBaseRef(path, base)
+  const head = await gitOk(path, ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'])
+  const [target, branch] = head.stdout.trim().split(/\r?\n/)
+  const fork = (await gitOk(path, ['merge-base', baseRef, target])).stdout.trim()
+  return { ...(await compareDetail(path, fork, target)), baseRef, branch }
+}
+
 export async function compareDetail(
   path: string,
   base: string,
   target: string
 ): Promise<CompareDetail> {
-  const res = await runGit(path, ['diff', '--name-status', '-M', base, target])
+  const res = await gitOk(path, ['-c', 'core.quotePath=false', 'diff', '--name-status', '-M', base, target, '--'])
   return { base, target, files: P.parseNameStatus(res.stdout) }
 }
 
@@ -608,9 +658,11 @@ export async function compareFileDiff(
   path: string,
   base: string,
   target: string,
-  file: string
+  file: string,
+  origPath?: string
 ): Promise<FileDiff> {
-  const res = await runGit(path, ['diff', '-M', base, target, '--', file])
+  const paths = origPath ? [origPath, file] : [file]
+  const res = await gitOk(path, ['diff', '-M', base, target, '--', ...paths.map((p) => `:(literal)${p}`)])
   return P.parseDiff(file, res.stdout)
 }
 
@@ -862,43 +914,82 @@ async function refExists(path: string, ref: string): Promise<boolean> {
   return res.code === 0 && !!res.stdout.trim()
 }
 
-/** True when the branch exists on any remote, e.g. origin/vnext. */
-async function remoteBranchExists(path: string, name: string): Promise<boolean> {
-  const res = await runGit(path, [
-    'for-each-ref',
-    '--count=1',
-    '--format=%(refname)',
-    `refs/remotes/*/${name}`
-  ])
-  return res.code === 0 && !!res.stdout.trim()
+/**
+ * Where a group's worktree of the repository at `path` goes: beside the
+ * repositories, as `<parent>/.worktrees/<branch>/<repo folder>`, so one
+ * group's checkouts sit together in one folder.
+ */
+function groupWorktreePath(path: string, branch: string): string {
+  const folder = branch.trim().replace(/[\\/:*?"<>|\s]+/g, '-').replace(/^-+|-+$/g, '') || 'group'
+  return join(dirname(resolve(path)), '.worktrees', folder, basename(resolve(path)))
 }
 
+async function isEmptyOrMissing(dir: string): Promise<boolean> {
+  try {
+    return (await fs.readdir(dir)).length === 0
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT'
+  }
+}
+
+type GroupWorktreePlan =
+  /** Create `branch` from `start` in a new worktree at `target`. */
+  | { kind: 'create'; target: string; start: string }
+  /** `branch` exists but isn't checked out: check it out in a new worktree at `target`. */
+  | { kind: 'checkout'; target: string }
+  /** `branch` is already checked out at `target` (undefined = the bookmarked folder). */
+  | { kind: 'existing'; target?: string }
+
 /**
- * Why `base` -> pull -> new `branch` cannot run here, or null when it can.
- * Checked before touching any repository so a group either goes together or
- * not at all, and re-checked per repo at run time in case something changed.
+ * Plans the group's worktree for one repository, or throws why it can't be
+ * made. The bookmarked folder is never touched, so its uncommitted work
+ * doesn't matter. Fetches first so the branch starts from the latest `base`.
+ * A repository that already has the branch (e.g. one added to the group after
+ * the branch was started) keeps or gets a worktree of it rather than blocking
+ * the rest.
  */
-async function branchFlowBlocker(
+async function groupWorktreePlan(
   path: string,
   base: string,
   branch: string
-): Promise<string | null> {
-  if (!(await isGitRepo(path))) return 'Not a Git repository'
-  const st = await status(path)
-  const dirty = [...st.staged, ...st.unstaged].filter((f) => f.status !== 'untracked')
-  if (dirty.length) {
-    return `${dirty.length} uncommitted change${dirty.length === 1 ? '' : 's'} — commit or stash first`
+): Promise<GroupWorktreePlan> {
+  if (!(await isGitRepo(path))) throw new Error('Not a Git repository')
+  if (base === branch) throw new Error('The base and new branch must differ')
+  if (await refExists(path, `refs/heads/${branch}`)) {
+    const list = await gitOk(path, ['worktree', 'list', '--porcelain'])
+    const owner = P.parseWorktrees(list.stdout).find((w) => !w.bare && w.branch === branch)
+    if (owner) {
+      if (owner.prunable || !(await isGitRepo(owner.path))) {
+        throw new Error(`Worktree for "${branch}" is unavailable: ${owner.path}`)
+      }
+      return { kind: 'existing', target: owner.main ? undefined : owner.path }
+    }
+    const target = groupWorktreePath(path, branch)
+    if (!(await isEmptyOrMissing(target))) throw new Error(`Folder already exists and isn't empty: ${target}`)
+    return { kind: 'checkout', target }
   }
-  if (await refExists(path, `refs/heads/${branch}`)) return `Branch "${branch}" already exists`
-  const hasLocalBase = await refExists(path, `refs/heads/${base}`)
-  const hasRemoteBase = await remoteBranchExists(path, base)
-  if (!hasLocalBase && !hasRemoteBase) return `No branch "${base}" locally or on a remote`
-  // A local base without an upstream would make the pull fail with "no tracking
-  // information"; a remote-only base gets one when checkout creates it.
-  if (hasLocalBase && !(await refExists(path, `${base}@{upstream}`))) {
-    return `"${base}" has no upstream branch to pull from`
+  const target = groupWorktreePath(path, branch)
+  if (!(await isEmptyOrMissing(target))) throw new Error(`Folder already exists and isn't empty: ${target}`)
+  await gitOk(path, ['fetch', '--all', '--prune'])
+  return { kind: 'create', target, start: await groupBaseRef(path, base) }
+}
+
+async function groupBaseRef(path: string, base: string): Promise<string> {
+  await gitOk(path, ['check-ref-format', `refs/heads/${base}`])
+  const res = await gitOk(path, ['for-each-ref', '--format=%(refname)', `refs/remotes/*/${base}`])
+  const remotes = res.stdout.split('\n').map((l) => l.trim()).filter(Boolean)
+  const start =
+    remotes.find((r) => r === `refs/remotes/origin/${base}`) ??
+    (remotes.length === 1 ? remotes[0] : null) ??
+    ((await refExists(path, `refs/heads/${base}`)) ? `refs/heads/${base}` : null)
+  if (!start) {
+    throw new Error(
+      remotes.length > 1
+        ? `"${base}" exists on ${remotes.length} remotes and none is origin`
+        : `No branch "${base}" locally or on a remote`
+    )
   }
-  return null
+  return start
 }
 
 /** Dry run of createGroupBranch across a group's repositories. */
@@ -910,10 +1001,14 @@ export async function checkGroupBranch(
   return Promise.all(
     paths.map(async (path) => {
       try {
-        const blocker = await branchFlowBlocker(path, base, branch)
-        return blocker
-          ? { path, ok: false, message: blocker }
-          : { path, ok: true, message: `Ready — will branch from "${base}"` }
+        const plan = await groupWorktreePlan(path, base, branch)
+        const message =
+          plan.kind === 'create'
+            ? `Ready — will create "${branch}" from "${plan.start}" in ${plan.target}`
+            : plan.kind === 'checkout'
+              ? `Ready — will check out existing "${branch}" in ${plan.target}`
+              : `Already has "${branch}" in ${plan.target ?? path} — will use it`
+        return { path, worktreePath: plan.target, ok: true, message }
       } catch (e) {
         return { path, ok: false, message: String((e as Error)?.message || e) }
       }
@@ -921,7 +1016,12 @@ export async function checkGroupBranch(
   )
 }
 
-/** Checks out `base`, fast-forwards it, then creates `branch` in each repository. */
+/**
+ * Gives the group its own worktree in each repository: `branch` is created
+ * from the freshly fetched `base` and checked out in a new folder, leaving the
+ * bookmarked folder as it was. Repositories that already have `branch` reuse
+ * its worktree, or get one for it.
+ */
 export async function createGroupBranch(
   paths: string[],
   base: string,
@@ -930,12 +1030,37 @@ export async function createGroupBranch(
   const results: GroupRepoResult[] = []
   for (const path of paths) {
     try {
-      const blocker = await branchFlowBlocker(path, base, branch)
-      if (blocker) throw new Error(blocker)
-      await gitOk(path, ['checkout', base])
-      await gitOk(path, ['pull', '--ff-only'])
-      await gitOk(path, ['checkout', '-b', branch])
-      results.push({ path, ok: true, message: `Created "${branch}" from "${base}"` })
+      const plan = await groupWorktreePlan(path, base, branch)
+      if (plan.kind === 'existing') {
+        results.push({
+          path,
+          worktreePath: plan.target,
+          ok: true,
+          message: `Using existing "${branch}" in ${plan.target ?? path}`
+        })
+        continue
+      }
+      forgetPath(plan.target)
+      if (plan.kind === 'checkout') {
+        await gitOk(path, ['worktree', 'add', '--end-of-options', plan.target, branch])
+        results.push({
+          path,
+          worktreePath: plan.target,
+          ok: true,
+          message: `Checked out existing "${branch}" in ${plan.target}`
+        })
+        continue
+      }
+      // --no-track: the new branch must not push to (or pull from) the base.
+      await gitOk(path, [
+        'worktree', 'add', '--no-track', '-b', branch, '--end-of-options', plan.target, plan.start
+      ])
+      results.push({
+        path,
+        worktreePath: plan.target,
+        ok: true,
+        message: `Created "${branch}" from "${plan.start}" in ${plan.target}`
+      })
     } catch (e) {
       results.push({ path, ok: false, message: String((e as Error)?.message || e) })
     }
@@ -951,25 +1076,34 @@ async function remoteBranchCount(path: string, name: string): Promise<number> {
 }
 
 /**
- * Why the existing `branch` cannot be checked out here, or null when it can.
- * Unlike branchFlowBlocker the branch must already exist — locally, or on
- * exactly one remote (git then creates a local tracking branch automatically).
+ * Shared preflight for preview and execution. Reusing an existing worktree
+ * changes neither index, so dirty files in either tree are not a blocker.
  */
-async function checkoutFlowBlocker(path: string, branch: string): Promise<string | null> {
-  if (!(await isGitRepo(path))) return 'Not a Git repository'
+async function groupCheckoutRepo(path: string, branch: string, execute: boolean): Promise<GroupRepoResult> {
+  if (!(await isGitRepo(path))) throw new Error('Not a Git repository')
   const st = await status(path)
-  if (st.branch === branch) return null
+  if (st.branch === branch) return { path, ok: true, message: `Already on "${branch}"` }
+  const list = await gitOk(path, ['worktree', 'list', '--porcelain'])
+  const owner = P.parseWorktrees(list.stdout).find((w) => !w.bare && w.branch === branch)
+  if (owner) {
+    if (owner.prunable || !(await isGitRepo(owner.path))) {
+      throw new Error(`Worktree for "${branch}" is unavailable: ${owner.path}`)
+    }
+    return { path, worktreePath: owner.path, ok: true, message: `Use existing worktree: ${owner.path}` }
+  }
   const dirty = [...st.staged, ...st.unstaged].filter((f) => f.status !== 'untracked')
   if (dirty.length) {
-    return `${dirty.length} uncommitted change${dirty.length === 1 ? '' : 's'} — commit or stash first`
+    throw new Error(`${dirty.length} uncommitted change${dirty.length === 1 ? '' : 's'} — commit or stash first`)
   }
-  if (await refExists(path, `refs/heads/${branch}`)) return null
-  const remotes = await remoteBranchCount(path, branch)
-  if (remotes === 1) return null
-  if (remotes > 1) {
-    return `Branch "${branch}" exists on ${remotes} remotes — check it out manually once so git knows which to track`
+  if (!(await refExists(path, `refs/heads/${branch}`))) {
+    const remotes = await remoteBranchCount(path, branch)
+    if (!remotes) throw new Error(`No branch "${branch}" locally or on a remote`)
+    if (remotes > 1) {
+      throw new Error(`Branch "${branch}" exists on ${remotes} remotes — check it out manually once so git knows which to track`)
+    }
   }
-  return `No branch "${branch}" locally or on a remote`
+  if (execute) await gitOk(path, ['checkout', branch])
+  return { path, ok: true, message: execute ? `Checked out "${branch}"` : `Ready — will check out "${branch}"` }
 }
 
 /** Dry run of checkoutGroupBranch across a group's repositories. */
@@ -980,12 +1114,7 @@ export async function checkGroupCheckout(
   return Promise.all(
     paths.map(async (path) => {
       try {
-        const blocker = await checkoutFlowBlocker(path, branch)
-        if (blocker) return { path, ok: false, message: blocker }
-        const st = await status(path)
-        return st.branch === branch
-          ? { path, ok: true, message: `Already on "${branch}"` }
-          : { path, ok: true, message: `Ready — will check out "${branch}"` }
+        return await groupCheckoutRepo(path, branch, false)
       } catch (e) {
         return { path, ok: false, message: String((e as Error)?.message || e) }
       }
@@ -1040,18 +1169,228 @@ export async function checkoutGroupBranch(
   const results: GroupRepoResult[] = []
   for (const path of paths) {
     try {
-      const blocker = await checkoutFlowBlocker(path, branch)
-      if (blocker) throw new Error(blocker)
-      const st = await status(path)
-      if (st.branch === branch) {
-        results.push({ path, ok: true, message: `Already on "${branch}"` })
-      } else {
-        await gitOk(path, ['checkout', branch])
-        results.push({ path, ok: true, message: `Checked out "${branch}"` })
-      }
+      results.push(await groupCheckoutRepo(path, branch, true))
     } catch (e) {
       results.push({ path, ok: false, message: String((e as Error)?.message || e) })
     }
   }
   return results
+}
+
+/** A Complete group blocker, optionally with a one-click resolution. */
+class CompleteBlocker extends Error {
+  constructor(
+    message: string,
+    readonly fix?: GroupCompleteFix
+  ) {
+    super(message)
+  }
+}
+
+function completeFailure(path: string, e: unknown): GroupRepoResult {
+  const fix = e instanceof CompleteBlocker ? e.fix : undefined
+  return { path, ok: false, message: String((e as Error)?.message || e), ...(fix ? { fix } : {}) }
+}
+
+/** Check and execute the same local cleanup without syncing the bookmarked folder. */
+async function groupCompleteRepo(
+  path: string,
+  base: string,
+  branch: string,
+  ov: GroupCompleteOverride,
+  execute: boolean
+): Promise<GroupRepoResult> {
+  if (!(await isGitRepo(path))) throw new Error('Not a Git repository')
+  if (base === branch) throw new Error('The base and feature branch must differ')
+  await gitOk(path, ['check-ref-format', `refs/heads/${branch}`])
+  await gitOk(path, ['check-ref-format', `refs/heads/${base}`])
+
+  const [list, top, hasBranch] = await Promise.all([
+    gitOk(path, ['worktree', 'list', '--porcelain']),
+    topLevel(path),
+    refExists(path, `refs/heads/${branch}`)
+  ])
+  const trees = P.parseWorktrees(list.stdout).filter((w) => !w.bare)
+  const here = (w: WorktreeInfo): boolean => samePath(w.path, top ?? path)
+  // Only a folder sitting on the doomed branch is moved; any other branch is left alone.
+  const switchToBase = trees.some((w) => here(w) && w.branch === branch)
+
+  if (switchToBase) {
+    if (!(await refExists(path, `refs/heads/${base}`))) {
+      throw new Error(`"${branch}" is checked out here. Switch to another branch first or choose a local base.`)
+    }
+    const baseElsewhere = trees.find((w) => w.branch === base && !here(w))
+    if (baseElsewhere) {
+      throw new Error(`"${base}" is checked out in another worktree: ${baseElsewhere.path}`)
+    }
+    const st = await gitOk(path, ['--no-optional-locks', 'status', '--porcelain'])
+    if (st.stdout.trim()) throw new Error(`Commit or stash changes before switching off "${branch}"`)
+  }
+
+  const remove: { tree: WorktreeInfo; changes: number }[] = []
+  for (const w of trees) {
+    if (w.branch !== branch || here(w)) continue
+    if (w.main) throw new Error(`"${branch}" is checked out in the main working tree: ${w.path}`)
+    if (w.locked) throw new Error(`Worktree is locked: ${w.path}`)
+    let changes = 0
+    if (!w.prunable) {
+      const wst = await gitOk(w.path, ['--no-optional-locks', 'status', '--porcelain'])
+      changes = wst.stdout.split('\n').filter((l) => l.trim()).length
+      if (changes && !ov.discardChanges) {
+        throw new CompleteBlocker(
+          `Worktree has ${plural(changes, 'uncommitted change')}: ${w.path}`,
+          'discardChanges'
+        )
+      }
+    }
+    remove.push({ tree: w, changes })
+  }
+
+  if (hasBranch && !ov.forceDelete) {
+    // A repository may not use the group's base. Its current checkout can
+    // still prove the feature commits are retained after cleanup.
+    const tips = [`refs/heads/${base}`, `refs/remotes/origin/${base}`]
+    if (!switchToBase) tips.push('HEAD')
+    let merged = false
+    for (const tip of tips) {
+      if (!(await refExists(path, tip))) continue
+      const result = await runGit(path, ['merge-base', '--is-ancestor', `refs/heads/${branch}`, tip])
+      if (result.code === 0) {
+        merged = true
+        break
+      }
+      if (result.code !== 1) throw new Error(result.stderr || 'Could not check merge status')
+    }
+    if (!merged) throw new CompleteBlocker(`Cannot verify "${branch}" is merged locally`, 'forceDelete')
+  }
+
+  const discarded = remove.reduce((n, r) => n + r.changes, 0)
+  const steps: string[] = []
+  if (switchToBase) steps.push(`switch to "${base}"`)
+  if (discarded) steps.push(`discard ${plural(discarded, 'uncommitted change')}`)
+  if (remove.length) steps.push(`remove ${plural(remove.length, 'worktree')}`)
+  if (hasBranch) steps.push(`delete "${branch}"`)
+  if (!steps.length) return { path, ok: true, message: 'Nothing to remove' }
+
+  if (execute) {
+    if (switchToBase) await gitOk(path, ['switch', '--no-guess', '--', base])
+    for (const { tree, changes } of remove) {
+      await removeWorktree(path, tree.path, changes > 0)
+    }
+    if (hasBranch) await gitOk(path, ['branch', '-D', '--', branch])
+  }
+
+  const summary = steps.join(', ')
+  return {
+    path,
+    ok: true,
+    message: execute ? `Done — ${summary}` : `Ready — will ${summary}`
+  }
+}
+
+/** Dry run of completeGroup across a group's repositories. */
+export async function checkGroupComplete(
+  paths: string[],
+  base: string,
+  branch: string,
+  overrides: Record<string, GroupCompleteOverride>
+): Promise<GroupRepoResult[]> {
+  return Promise.all(
+    paths.map(async (path) => {
+      try {
+        return await groupCompleteRepo(path, base, branch, overrides[path] ?? {}, false)
+      } catch (e) {
+        return completeFailure(path, e)
+      }
+    })
+  )
+}
+
+/** Removes the feature's linked worktrees and local branch in each repository. */
+export async function completeGroup(
+  paths: string[],
+  base: string,
+  branch: string,
+  overrides: Record<string, GroupCompleteOverride>
+): Promise<GroupRepoResult[]> {
+  const results: GroupRepoResult[] = []
+  for (const path of paths) {
+    try {
+      results.push(await groupCompleteRepo(path, base, branch, overrides[path] ?? {}, true))
+    } catch (e) {
+      results.push(completeFailure(path, e))
+    }
+  }
+  return results
+}
+
+// --- Worktrees ------------------------------------------------------------
+
+/** Drops everything cached about a working-tree folder that was just created or removed. */
+function forgetPath(target: string): void {
+  for (const key of [...topLevels.keys()]) if (samePath(key, target)) topLevels.delete(key)
+  for (const key of [...gitDirCache.keys()]) if (samePath(key, target)) gitDirCache.delete(key)
+  for (const key of [...watches.keys()]) if (samePath(key, target)) forgetWatch(key)
+}
+
+/**
+ * Every working tree of the repository at `path`, the main one first. Their
+ * uncommitted-change counts cost a git call each, so are only read when the
+ * repository actually has linked worktrees.
+ */
+export async function worktrees(path: string): Promise<WorktreeInfo[]> {
+  const [res, top] = await Promise.all([
+    runGit(path, ['worktree', 'list', '--porcelain']),
+    topLevel(path)
+  ])
+  if (res.code !== 0) return []
+  const list = P.parseWorktrees(res.stdout)
+  for (const w of list) w.current = samePath(w.path, top)
+  if (list.length > 1) {
+    await Promise.all(
+      list.map(async (w) => {
+        if (w.bare || w.prunable) return
+        const st = await runGit(w.path, ['--no-optional-locks', 'status', '--porcelain'])
+        w.changes = st.code === 0 ? st.stdout.split('\n').filter((l) => l.trim()).length : null
+      })
+    )
+  }
+  return list
+}
+
+export async function addWorktree(path: string, opts: AddWorktreeOptions): Promise<void> {
+  const target = opts.path.trim()
+  if (!target || !isAbsolute(target)) throw new Error('The worktree folder must be an absolute path.')
+  if (!opts.ref.trim()) throw new Error('Choose a branch or commit to check out.')
+  const args = ['worktree', 'add']
+  if (opts.detach) args.push('--detach')
+  else if (opts.newBranch?.trim()) args.push('-b', opts.newBranch.trim())
+  // Positional arguments can't then be mistaken for options, whatever they hold.
+  args.push('--end-of-options', target, opts.ref.trim())
+  forgetPath(target)
+  await gitOk(path, args)
+}
+
+/** Removes a linked worktree; `force` also discards its changes and overrides a lock. */
+export async function removeWorktree(path: string, target: string, force: boolean): Promise<void> {
+  // A doubled --force is git's way of saying "even though it is locked".
+  const args = ['worktree', 'remove', ...(force ? ['--force', '--force'] : [])]
+  await gitOk(path, [...args, '--end-of-options', target])
+  forgetPath(target)
+}
+
+export async function pruneWorktrees(path: string): Promise<void> {
+  await gitOk(path, ['worktree', 'prune'])
+}
+
+export async function lockWorktree(
+  path: string,
+  target: string,
+  lock: boolean,
+  reason?: string
+): Promise<void> {
+  const args = lock
+    ? ['worktree', 'lock', ...(reason?.trim() ? ['--reason', reason.trim()] : [])]
+    : ['worktree', 'unlock']
+  await gitOk(path, [...args, '--end-of-options', target])
 }

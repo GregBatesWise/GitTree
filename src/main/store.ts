@@ -122,6 +122,26 @@ export async function deleteGroup(id: string): Promise<void> {
   await writeGroups(list)
 }
 
+/** Records (path) or forgets (null) the group's own worktree for each repository id given. */
+export async function setGroupWorktrees(
+  id: string,
+  patch: Record<string, string | null>,
+  reviewBase?: string
+): Promise<void> {
+  const list = await readGroups()
+  const g = list.find((x) => x.id === id)
+  if (!g) return
+  const next = { ...g.worktrees }
+  if (reviewBase) g.reviewBase = reviewBase
+  for (const [repoId, path] of Object.entries(patch)) {
+    if (path) next[repoId] = path
+    else delete next[repoId]
+  }
+  if (Object.keys(next).length) g.worktrees = next
+  else delete g.worktrees
+  await writeGroups(list)
+}
+
 /**
  * Adds or removes one repository's membership of one group. A repository may
  * belong to any number of groups at once, so only the target group is touched.

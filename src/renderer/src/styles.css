@@ -215,6 +215,29 @@ select option {
   opacity: 0.4;
 }
 
+/* Another working tree of the repository above it. */
+.repo-row.worktree {
+  padding-left: 22px;
+  font-size: 12px;
+}
+
+.repo-wt-mark {
+  flex-shrink: 0;
+  color: var(--cyan);
+}
+
+.repo-select-wt {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-left: 6px;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--cyan);
+}
+
 .repo-grip {
   flex-shrink: 0;
   width: 10px;
@@ -486,6 +509,49 @@ body.resizing-v {
   color: var(--text-dim);
 }
 
+/* Branch checked out in another worktree: shows which one. */
+.wt-badge {
+  flex: 0 1000 auto;
+  min-width: 2.5em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9.5px;
+  font-family: var(--mono);
+  color: var(--cyan);
+  border: 1px solid var(--cyan);
+  border-radius: 9px;
+  padding: 0 5px;
+  opacity: 0.85;
+}
+
+.side-item.in-worktree .label {
+  color: var(--text-dim);
+}
+
+/* Worktree folder name, after its branch. Shrinks before the branch does. */
+.wt-path {
+  flex: 0 1000 auto;
+  min-width: 2em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  font-family: var(--mono);
+  color: var(--text-dim);
+}
+
+.side-item.wt-item .label {
+  flex: 1 1 auto;
+}
+
+.side-count {
+  margin-left: 6px;
+  font-size: 10px;
+  color: var(--text-dim);
+  text-transform: none;
+}
+
 .tag-where {
   flex-shrink: 0;
   font-size: 9px;
@@ -727,6 +793,12 @@ body.resizing-v {
   color: var(--green);
 }
 
+/* A local branch checked out in another worktree. */
+.ref-badge.local.in-worktree {
+  border-color: var(--cyan);
+  border-style: dashed;
+}
+
 .ref-badge.remote {
   background: rgba(229, 192, 123, 0.15);
   color: var(--yellow);
@@ -812,6 +884,13 @@ body.resizing-v {
 /* ---------- File list ---------- */
 .file-list {
   overflow: auto;
+}
+
+:where(button).file-row {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
 }
 
 .file-row {
@@ -1385,6 +1464,63 @@ body.resizing-v {
   color: var(--text-dim);
 }
 
+.flow-row .flow-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-chip {
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  padding: 1px 8px;
+  cursor: pointer;
+}
+
+.flow-chip:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.flow-fix-all {
+  margin-left: 10px;
+}
+
+.flow-working .flow-icon {
+  color: var(--accent);
+}
+
+.flow-waiting {
+  opacity: 0.55;
+}
+
+.flow-spin {
+  display: inline-block;
+  animation: flow-spin 1s linear infinite;
+}
+
+@keyframes flow-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.flow-progress {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border-soft);
+  overflow: hidden;
+}
+
+.flow-progress-bar {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+
 .group-flow-note {
   font-size: 12px;
   color: var(--text-dim);
@@ -1564,6 +1700,41 @@ body.resizing-v {
   overflow: hidden;
 }
 
+.modal:has(.group-review) {
+  width: 90vw;
+  height: 90vh;
+}
+
+.modal:has(.group-review) .modal-body,
+.group-review {
+  flex: 1;
+  min-height: 0;
+}
+
+.review-controls,
+.group-review {
+  display: flex;
+  gap: 12px;
+}
+
+.review-controls {
+  align-items: flex-end;
+}
+
+.group-review .file-list {
+  width: 30%;
+  overflow-wrap: anywhere;
+}
+
+.group-review section {
+  margin-bottom: 16px;
+}
+
+.group-review .file-row {
+  width: 100%;
+  text-align: left;
+}
+
 .modal h3 {
   margin: 0;
   padding: 14px 16px;
@@ -1625,6 +1796,28 @@ body.resizing-v {
   font-size: 12px;
 }
 
+.modal-note.modal-warn {
+  color: var(--yellow);
+}
+
+.modal .check.indent {
+  padding-left: 22px;
+}
+
+.modal select {
+  background: var(--bg);
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  color: var(--text);
+  padding: 6px 8px;
+  font-size: 13px;
+  font-family: var(--sans);
+}
+
+.dialog-subject .wt-path {
+  margin-left: auto;
+}
+
 .modal .radio {
   flex-direction: row;
   align-items: flex-start;
@@ -1639,6 +1832,43 @@ body.resizing-v {
 
 .modal .radio b {
   color: var(--text-bright);
+}
+
+.shortcuts-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.shortcuts-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.shortcuts-table td.shortcut-actions {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.shortcuts-table td.shortcut-actions .mini-btn + .mini-btn {
+  margin-left: 6px;
+}
+
+.shortcut-key {
+  min-width: 130px;
+  padding: 4px 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-bright);
+  background: var(--bg);
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.shortcut-key.recording {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* ---------- History filter bar ---------- */

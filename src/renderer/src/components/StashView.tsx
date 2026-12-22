@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useStore } from '../store'
 import { DiffViewer } from './DiffViewer'
+import { useFileMenu } from './ContextMenu'
 import { DropStashDialog } from './DropStashDialog'
 import { useResizable } from '../lib/useResizable'
 import type { FileChange } from '@shared/types'
@@ -27,6 +28,7 @@ function statusLetter(status: FileChange['status']): string {
 }
 
 export function StashView() {
+  const { openMenu, menu } = useFileMenu()
   const stash = useStore((s) => s.selectedStash)
   const detail = useStore((s) => s.stashDetail)
   const selectedFile = useStore((s) => s.selectedFile)
@@ -89,6 +91,7 @@ export function StashView() {
                   key={f.path}
                   className={'file-row' + (active ? ' selected' : '')}
                   onClick={() => selectStashFile(f.path)}
+                  onContextMenu={(e) => openMenu(e, f.path)}
                   title={f.origPath ? `${f.origPath} → ${f.path}` : f.path}
                 >
                   <span className={'st ' + f.status}>{statusLetter(f.status)}</span>
@@ -111,6 +114,7 @@ export function StashView() {
         title="Drag to resize"
       />
       <DiffViewer />
+      {menu}
       {dropping && <DropStashDialog stash={stash} onClose={() => setDropping(false)} />}
     </div>
   )

@@ -10,8 +10,12 @@ export interface RepoGroup {
   id: string
   name: string
   repoIds: string[]
-  /** Optional issue/feature id appended to every commit made in this group, e.g. "190190" -> "#190190". */
+  /** Issue/feature id appended to every commit made in this group, e.g. "190190" -> "#190190". */
   featureId?: string
+  /** The group's own working tree for each member, by repository id. Opened
+   *  instead of the bookmarked folder while the group is selected. */
+  worktrees?: Record<string, string>
+  reviewBase?: string
 }
 
 export interface AppSettings {
@@ -22,14 +26,30 @@ export interface AppSettings {
    * commit message. The commit box shows an opt-out checkbox bound to this.
    */
   appendFeatureId?: boolean
+  /** Keyboard shortcuts changed from their defaults, by action id; '' = unassigned. */
+  shortcuts?: Record<string, string>
 }
 
 /** Outcome of one repository in a group-wide operation. */
 export interface GroupRepoResult {
   path: string
+  /** Existing worktree to use instead of checking out in the bookmarked folder. */
+  worktreePath?: string
   ok: boolean
   /** What was done, or why the repository is blocked. */
   message: string
+  /** A one-click resolution for this blocker (Complete group only). */
+  fix?: GroupCompleteFix
+}
+
+/** Per-repository overrides that resolve a Complete group blocker. */
+export type GroupCompleteFix = 'forceDelete' | 'discardChanges'
+
+export interface GroupCompleteOverride {
+  /** Delete the feature branch with -D even though it doesn't look merged. */
+  forceDelete?: boolean
+  /** Throw away uncommitted changes only in the feature worktrees being removed. */
+  discardChanges?: boolean
 }
 
 export interface CommitInfo {
@@ -102,6 +122,42 @@ export interface BranchInfo {
    *  — typically a branch whose PR was merged and whose origin ref was deleted,
    *  so it is safe to delete locally. */
   gone: boolean
+  /** Working tree that has this branch checked out (this one when `current`),
+   *  or null. A branch checked out in another worktree can't be checked out
+   *  or deleted here. */
+  worktreePath: string | null
+}
+
+export interface WorktreeInfo {
+  /** Absolute path, as git reports it (forward slashes on Windows). */
+  path: string
+  /** Checked-out commit; null on an unborn branch or a bare entry. */
+  head: string | null
+  /** Short branch name; null when detached or bare. */
+  branch: string | null
+  detached: boolean
+  bare: boolean
+  /** The repository's original working tree, which can't be removed. */
+  main: boolean
+  /** The working tree the request was made from. */
+  current: boolean
+  locked: boolean
+  lockReason: string | null
+  /** Git thinks its folder is gone; `git worktree prune` would drop it. */
+  prunable: boolean
+  /** Uncommitted changes (incl. untracked files); null when unknown. */
+  changes: number | null
+}
+
+export interface AddWorktreeOptions {
+  /** Absolute folder to create; it must not exist or must be empty. */
+  path: string
+  /** Commit-ish to check out (an existing branch name when `newBranch` is unset). */
+  ref: string
+  /** Create this branch at `ref` and check it out. */
+  newBranch?: string
+  /** Check `ref` out on a detached HEAD instead of a branch. */
+  detach?: boolean
 }
 
 export interface StashInfo {
@@ -169,6 +225,11 @@ export interface CompareDetail {
   base: string // older commit
   target: string // newer commit
   files: FileChange[]
+}
+
+export interface ReviewDetail extends CompareDetail {
+  baseRef: string
+  branch: string
 }
 
 export interface StashDetail {

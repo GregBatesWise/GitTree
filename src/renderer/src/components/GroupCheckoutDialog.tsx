@@ -75,13 +75,14 @@ export function GroupCheckoutDialog({ group, onClose }: { group: RepoGroup; onCl
         <p className="group-flow-summary">
           Check out <code>{trimmedBranch || '…'}</code> in each of the {paths.length} repositor
           {paths.length === 1 ? 'y' : 'ies'} in this group. The branch must already exist there —
-          use Start branch from the Groups dialog to create it first.
+          use Start branch from the Groups dialog to create it first. If another worktree
+          already has the branch, this group will use that folder without changing either worktree.
         </p>
 
         <div className="group-flow-fields">
           <label>
             Branch
-            <input type="text" autoFocus value={branch} onChange={(e) => edit(e.target.value)} />
+            <input type="text" autoFocus disabled={!!busy} value={branch} onChange={(e) => edit(e.target.value)} />
           </label>
         </div>
 

@@ -31,6 +31,7 @@ export default function App() {
   const dismissToast = useStore((s) => s.dismissToast)
   const busy = useStore((s) => s.busy)
   const loading = useStore((s) => s.loading)
+  const taskbarActive = !!busy || loading
   const addRepo = useStore((s) => s.addRepoViaDialog)
   const refreshAll = useStore((s) => s.refreshAll)
 
@@ -64,6 +65,10 @@ export default function App() {
   }, [init])
 
   useEffect(() => window.api.onRefresh(() => refreshAll()), [refreshAll])
+
+  useEffect(() => {
+    window.api.setTaskbarActivity(taskbarActive)
+  }, [taskbarActive])
 
   // Coming back to the app is the moment the on-screen state is most likely to
   // be stale (commits made in a terminal, branches changed elsewhere).

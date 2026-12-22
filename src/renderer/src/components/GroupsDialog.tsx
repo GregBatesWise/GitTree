@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useStore } from '../store'
 import { Modal } from './Dialog'
 import { GroupBranchDialog, toBranchName } from './GroupBranchDialog'
+import { GroupCompleteDialog } from './GroupCompleteDialog'
 import type { RepoGroup } from '@shared/types'
 
 function GroupRow({
@@ -10,6 +11,7 @@ function GroupRow({
   onDelete,
   onSetFeatureId,
   onStartBranch,
+  onComplete,
   onCopyRepos,
   onCopyReviewPrompt
 }: {
@@ -18,6 +20,7 @@ function GroupRow({
   onDelete: (id: string) => void
   onSetFeatureId: (id: string, featureId: string) => void
   onStartBranch: (group: RepoGroup) => void
+  onComplete: (group: RepoGroup) => void
   onCopyRepos: (group: RepoGroup) => void
   onCopyReviewPrompt: (group: RepoGroup) => void
 }) {
@@ -65,10 +68,18 @@ function GroupRow({
       <button
         className="btn btn-sm"
         disabled={!group.repoIds.length}
-        title="Check out the base branch, pull, then create this group's branch in every repository"
+        title="Give this group its own worktree in every repository, on a new branch from the latest base branch"
         onClick={() => onStartBranch(group)}
       >
         Start branch
+      </button>
+      <button
+        className="btn btn-sm"
+        disabled={!group.repoIds.length}
+        title="Remove the feature's linked worktrees and local branch, then optionally delete the group"
+        onClick={() => onComplete(group)}
+      >
+        Complete
       </button>
       <button
         className="btn btn-sm"
@@ -111,6 +122,7 @@ export function GroupsDialog({ onClose }: { onClose: () => void }) {
   const copyText = useStore((s) => s.copyText)
   const [newName, setNewName] = useState('')
   const [branchGroup, setBranchGroup] = useState<RepoGroup | null>(null)
+  const [completeGroup, setCompleteGroup] = useState<RepoGroup | null>(null)
   // Which group's membership the checkboxes below edit; defaults to the first.
   const [assignGroupId, setAssignGroupId] = useState('')
 
@@ -151,6 +163,9 @@ export function GroupsDialog({ onClose }: { onClose: () => void }) {
   if (branchGroup) {
     return <GroupBranchDialog group={branchGroup} onClose={() => setBranchGroup(null)} />
   }
+  if (completeGroup) {
+    return <GroupCompleteDialog group={completeGroup} onClose={() => setCompleteGroup(null)} />
+  }
 
   return (
     <Modal
@@ -189,6 +204,7 @@ export function GroupsDialog({ onClose }: { onClose: () => void }) {
                 onDelete={deleteGroup}
                 onSetFeatureId={setGroupFeatureId}
                 onStartBranch={setBranchGroup}
+                onComplete={setCompleteGroup}
                 onCopyRepos={copyGroupRepos}
                 onCopyReviewPrompt={copyReviewPrompt}
               />

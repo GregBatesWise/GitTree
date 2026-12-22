@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
-import { activeLineSelection, useStore } from '../store'
+import { activeLineSelection, bookmarkFor, useStore } from '../store'
 import { DiffViewer } from './DiffViewer'
-import { ContextMenu, type MenuItem } from './ContextMenu'
+import { useFileMenu, type MenuItem } from './ContextMenu'
 import { ConfirmDialog } from './Dialog'
 import { useResizable } from '../lib/useResizable'
 import { claimsKey, nextRowIndex } from '../lib/keys'
+import { matchesShortcut, SHORTCUTS, type ShortcutAction } from '../lib/shortcuts'
 import type { FileChange } from '@shared/types'
 
 type Side = 'staged' | 'unstaged'
@@ -98,7 +99,7 @@ function FileRow({
 
 let autofilledMerge = ''
 
-function CommitBox() {
+function CommitBox({ onPrevPane }: { onPrevPane: () => void }) {
   const [amend, setAmend] = useState(false)
   const [pushOnCommit, setPushOnCommit] = useState(false)
   // The draft lives in the store so it survives this component being unmounted
@@ -109,10 +110,12 @@ function CommitBox() {
   const remotes = useStore((s) => s.remotes)
   const groups = useStore((s) => s.groups)
   const repos = useStore((s) => s.repos)
+  const worktrees = useStore((s) => s.worktrees)
   const active = useStore((s) => s.activeRepoPath)
   const activeGroupId = useStore((s) => s.activeGroupId)
   const commit = useStore((s) => s.commit)
   const busy = useStore((s) => s.busy)
+  const shortcuts = useStore((s) => s.shortcuts)
 
   const mergeMessage = status?.mergeMessage ?? null
   useEffect(() => {
@@ -129,13 +132,14 @@ function CommitBox() {
   // selected group doesn't contain this repo — no suffix is offered or applied.
   const featureSuffix = useMemo(() => {
     if (!activeGroupId) return ''
-    const repo = repos.find((r) => r.path === active)
+    // A worktree belongs to its repository's bookmark (and so to its groups).
+    const repo = bookmarkFor({ repos, worktrees, activeRepoPath: active }, active)
     if (!repo) return ''
     const group = groups.find((g) => g.id === activeGroupId && g.repoIds.includes(repo.id))
     const id = group?.featureId?.trim()
     if (!id) return ''
     return id.startsWith('#') ? id : `#${id}`
-  }, [groups, repos, active, activeGroupId])
+  }, [groups, repos, worktrees, active, activeGroupId])
   // The user can opt out of the auto-append per group via this checkbox; the
   // choice persists in AppSettings and defaults to on.
   const appendFeatureId = useStore((s) => s.appendFeatureId)
@@ -166,7 +170,15 @@ function CommitBox() {
         value={message}
         onChange={(e) => setMessage(e.target.value)}
         onKeyDown={(e) => {
-          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && canCommit) onCommit()
+          if (matchesShortcut(e.nativeEvent, shortcuts.commit)) {
+            if (!canCommit) return
+            e.preventDefault()
+            onCommit()
+          } else if (matchesShortcut(e.nativeEvent, shortcuts.prevPane)) {
+            e.preventDefault()
+            e.currentTarget.blur()
+            onPrevPane()
+          }
         }}
       />
       {featureSuffix && (
@@ -236,39 +248,95 @@ export function WorkingCopy() {
     anchor: string
   } | null>(null)
 
-  const [menu, setMenu] = useState<{
-    x: number
-    y: number
-    path: string
-    deleted: boolean
-    conflicted: boolean
-  } | null>(null)
+  const { openMenu, menu } = useFileMenu()
   const [discarding, setDiscarding] = useState<string[] | null>(null)
 
-  // Space stages the selected unstaged file(s) (or unstages the selected staged
-  // file). Staging a single file auto-advances to the next one in the store.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key !== ' ' && e.code !== 'Space') return
-      if (claimsKey(e.target) || claimsKey(document.activeElement)) return
-      // An open dialog owns the keyboard; staging behind it would be invisible.
-      if (document.querySelector('.modal')) return
-      // We own Space in the working view — stop it scrolling the file list.
-      e.preventDefault()
-      // Ignore auto-repeat and overlapping runs so concurrent `git add`
-      // invocations can't collide on the index lock.
-      if (e.repeat || useStore.getState().busy) return
-      // Lines picked in the diff pane win over the file list: Space stages
-      // exactly what is highlighted there rather than the whole file.
-      if (activeLineSelection(useStore.getState())) {
-        useStore.getState().applyLineSelection()
+  // Moves between the staged list, the unstaged list and the commit message,
+  // skipping empty lists. `from` overrides where the move starts.
+  const goPane = (dir: 1 | -1, from?: 'commit'): void => {
+    const st = useStore.getState().status
+    const cur = useStore.getState().selectedFile
+    const panes = ['staged', 'unstaged', 'commit'] as const
+    const at = from === 'commit' ? 2 : cur?.kind === 'working' ? (cur.staged ? 0 : 1) : -1
+    const base = at < 0 ? (dir > 0 ? -1 : panes.length) : at
+    for (let step = 1; step < panes.length + (at < 0 ? 1 : 0); step++) {
+      const pane = panes[(((base + dir * step) % panes.length) + panes.length) % panes.length]
+      if (pane === 'commit') {
+        document.querySelector<HTMLTextAreaElement>('.commit-box textarea')?.focus()
         return
       }
+      const files = (pane === 'staged' ? st?.staged : st?.unstaged) ?? []
+      if (!files.length) continue
+      // Coming back to a list returns to the file already selected in it.
+      const file =
+        files.find(
+          (f) => cur?.kind === 'working' && f.path === cur.path && f.staged === cur.staged
+        ) ?? files[0]
+      setSelection({ side: pane, paths: [file.path], anchor: file.path })
+      select(file)
+      return
+    }
+  }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      const keys = useStore.getState().shortcuts
+      // The commit shortcut belongs to the commit box, which handles it itself.
+      const action = SHORTCUTS.map((s) => s.action).find(
+        (a): a is Exclude<ShortcutAction, 'commit'> =>
+          a !== 'commit' && matchesShortcut(e, keys[a])
+      )
+      if (!action) return
+      if (claimsKey(e.target) || claimsKey(document.activeElement)) return
+      // An open dialog owns the keyboard; acting behind it would be invisible.
+      if (document.querySelector('.modal')) return
       // Read the lists fresh rather than closing over them: a refresh landing
       // between renders would otherwise leave the captured paths stale.
       const st = useStore.getState().status
       const unstagedNow = st?.unstaged.map((f) => f.path) ?? []
       const stagedNow = st?.staged.map((f) => f.path) ?? []
+
+      switch (action) {
+        case 'nextFile':
+        case 'prevFile':
+          walkFiles(e, action === 'nextFile')
+          return
+        case 'nextPane':
+        case 'prevPane':
+          e.preventDefault()
+          goPane(action === 'nextPane' ? 1 : -1)
+          return
+        case 'discard': {
+          e.preventDefault()
+          if (e.repeat) return
+          const t =
+            selection?.side === 'unstaged'
+              ? selection.paths.filter((p) => unstagedNow.includes(p))
+              : sel?.kind === 'working' && !sel.staged && unstagedNow.includes(sel.path)
+                ? [sel.path]
+                : []
+          if (t.length) setDiscarding(t)
+          return
+        }
+        case 'toggleStage':
+          // We own the key in the working view — stop Space scrolling the file list.
+          e.preventDefault()
+          toggleStage(e, unstagedNow, stagedNow)
+          return
+      }
+    }
+
+    // Staging a single file auto-advances to the next one in the store.
+    const toggleStage = (e: KeyboardEvent, unstagedNow: string[], stagedNow: string[]): void => {
+      // Ignore auto-repeat and overlapping runs so concurrent `git add`
+      // invocations can't collide on the index lock.
+      if (e.repeat || useStore.getState().busy) return
+      // Lines picked in the diff pane win over the file list: stage exactly
+      // what is highlighted there rather than the whole file.
+      if (activeLineSelection(useStore.getState())) {
+        useStore.getState().applyLineSelection()
+        return
+      }
       if (selection && selection.side === 'unstaged') {
         const t = selection.paths.filter((p) => unstagedNow.includes(p))
         if (t.length) {
@@ -290,17 +358,10 @@ export function WorkingCopy() {
         else stage([sel.path])
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [selection, sel, stage, unstage])
 
-  // Up/Down walk the staged and unstaged panes as one continuous sequence, so
-  // Down off the last staged file lands on the first unstaged one.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
-      if (claimsKey(e.target) || claimsKey(document.activeElement)) return
-      if (document.querySelector('.modal')) return
+    // Walks the staged and unstaged panes as one continuous sequence, so
+    // moving down off the last staged file lands on the first unstaged one.
+    const walkFiles = (e: KeyboardEvent, down: boolean): void => {
       const st = useStore.getState().status
       const rows: { side: Side; file: FileChange }[] = [
         ...(st?.staged ?? []).map((file) => ({ side: 'staged' as Side, file })),
@@ -309,21 +370,21 @@ export function WorkingCopy() {
       if (!rows.length) return
       // Ours now — otherwise the list also scrolls natively, fighting scrollIntoView.
       e.preventDefault()
-      const down = e.key === 'ArrowDown'
       const cur = useStore.getState().selectedFile
       const at =
         cur?.kind === 'working'
           ? rows.findIndex((r) => r.file.path === cur.path && r.file.staged === cur.staged)
           : -1
       const row = rows[nextRowIndex(rows.length, at, down)]
-      // Collapse any multi-selection down to the row we moved onto, so Space
+      // Collapse any multi-selection down to the row we moved onto, so staging
       // and shift-click keep operating on what is actually highlighted.
       setSelection({ side: row.side, paths: [row.file.path], anchor: row.file.path })
       select(row.file)
     }
+
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [select])
+  }, [selection, sel, stage, unstage, select])
 
   // Keep the keyboard-selected row visible; a no-op when it already is.
   useEffect(() => {
@@ -399,19 +460,8 @@ export function WorkingCopy() {
     setDiscarding(selection.paths.filter((p) => unstagedPaths.includes(p)))
   }
 
-  const openMenu = (e: ReactMouseEvent, file: FileChange): void => {
-    e.preventDefault()
-    setMenu({
-      x: e.clientX,
-      y: e.clientY,
-      path: file.path,
-      deleted: file.status === 'deleted',
-      conflicted: file.status === 'conflicted'
-    })
-  }
-
-  const fileMenu = (path: string, deleted: boolean, conflicted: boolean): MenuItem[] => [
-    ...(conflicted
+  const fileMenu = ({ path, status }: FileChange): MenuItem[] => [
+    ...(status === 'conflicted'
       ? [
           { label: 'Accept incoming (theirs)', onClick: () => resolveConflict(path, 'theirs') },
           { label: 'Keep current (ours)', onClick: () => resolveConflict(path, 'ours') },
@@ -421,7 +471,7 @@ export function WorkingCopy() {
       : []),
     {
       label: 'Open',
-      disabled: deleted,
+      disabled: status === 'deleted',
       onClick: () => openFile(path)
     }
   ]
@@ -452,7 +502,7 @@ export function WorkingCopy() {
                 active={sel?.kind === 'working' && sel.path === f.path && sel.staged === f.staged}
                 multi={isMulti('staged', f.path)}
                 onClick={(e) => rowClick('staged', f, e)}
-                onContextMenu={(e) => openMenu(e, f)}
+                onContextMenu={(e) => openMenu(e, f.path, fileMenu(f))}
                 onStage={() => doStage(f.path)}
                 onUnstage={() => doUnstage(f.path)}
                 onDiscard={() => doDiscard(f.path)}
@@ -491,7 +541,7 @@ export function WorkingCopy() {
                 active={sel?.kind === 'working' && sel.path === f.path && sel.staged === f.staged}
                 multi={isMulti('unstaged', f.path)}
                 onClick={(e) => rowClick('unstaged', f, e)}
-                onContextMenu={(e) => openMenu(e, f)}
+                onContextMenu={(e) => openMenu(e, f.path, fileMenu(f))}
                 onStage={() => doStage(f.path)}
                 onUnstage={() => doUnstage(f.path)}
                 onDiscard={() => doDiscard(f.path)}
@@ -505,7 +555,7 @@ export function WorkingCopy() {
         {/* Keyed on the repo so "Amend"/"Push after commit" reset when it changes —
             carrying an amend flag across repos would be dangerous. The message
             itself is keyed by repo in the store, so it survives the remount. */}
-        <CommitBox key={active ?? 'none'} />
+        <CommitBox key={active ?? 'none'} onPrevPane={() => goPane(-1, 'commit')} />
       </div>
 
       <div
@@ -516,14 +566,7 @@ export function WorkingCopy() {
         title="Drag to resize"
       />
       <DiffViewer />
-      {menu && (
-        <ContextMenu
-          x={menu.x}
-          y={menu.y}
-          items={fileMenu(menu.path, menu.deleted, menu.conflicted)}
-          onClose={() => setMenu(null)}
-        />
-      )}
+      {menu}
       {discarding && (
         <ConfirmDialog
           title="Discard changes"
